@@ -258,6 +258,17 @@ def test_guard_api_server_without_the_bridge_stays_unattended(api_server_run, mo
     assert res["approved"] is False and "approvals.unattended_mode" in res["message"]
 
 
+@pytest.mark.parametrize("mode", ["manual", "smart"])
+def test_guard_api_server_ask_flag_without_a_session_bridge_stays_unattended(api_server_run, monkeypatch, mode):
+    """The gateway sets HERMES_EXEC_ASK for the whole process, but a synchronous Session Chat turn
+    registers no approval callback: unattended_mode (default deny) still decides, even when smart
+    approval would approve."""
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: mode)
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: "approve")
+    res = A.check_execute_code_guard("import os", "local")
+    assert res["approved"] is False and "approvals.unattended_mode" in res["message"]
+
+
 def test_guard_gateway_missing_notify_is_pending(gw_session):
     # No notify callback registered → backward-compat pending approval.
     res = A.check_execute_code_guard("import os", "local")

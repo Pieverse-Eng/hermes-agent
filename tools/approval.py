@@ -1261,9 +1261,14 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     approval_callback, is_cli, is_gateway, is_ask = _presence()
     # No user is present to approve arbitrary code in -q / cron / unattended
     # sessions: the first active context resolves instantly from its mode.
-    # Pieverse: only when nobody can answer, as in the shared gate (_run_approval_gate). An
-    # unattended platform with an approval bridge (api_server's /v1/runs, HERMES_EXEC_ASK) asks.
-    for ctx in (_unattended_contexts() if not (is_cli or is_gateway or is_ask) else ()):
+    # Pieverse: only when nobody can answer, as in the shared gate (_run_approval_gate). On an
+    # unattended platform the process-wide ask flag is not enough: this session must have a
+    # registered approval bridge (api_server's /v1/runs registers one per run). Synchronous
+    # Session Chat registers none and stays unattended.
+    answerable = is_cli or is_gateway or (is_ask and (
+        not approval_context._is_unattended_platform_approval_context()
+        or _gateway_notify_cb(get_current_session_key()) is not None))
+    for ctx in (_unattended_contexts() if not answerable else ()):
         if ctx.mode() == "deny":
             return _denied(
                 "BLOCKED: execute_code runs arbitrary local Python (including "
