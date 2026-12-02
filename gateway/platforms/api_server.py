@@ -4354,7 +4354,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 return None if gate is None else gate.run_here()
             if gate is None:
                 return deliver_to_live_owner(home, owner, message, author=author)
-            return gate.deliver(home, lambda: deliver_to_live_owner(home, owner, message, author=author))
+            return gate.deliver(home, lambda: deliver_to_live_owner(
+                home, owner, message, author=author, delivery_id=gate.delivery_id))
 
         record = await asyncio.to_thread(_admit)
         return None if record is None else (home, record)

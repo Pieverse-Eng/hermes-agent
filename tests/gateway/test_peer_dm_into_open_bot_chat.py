@@ -432,12 +432,18 @@ async def _until(predicate, what):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("written", [False, True], ids=["during-owner-lookup", "after-the-write"])
-async def test_a_second_cancel_while_the_withdrawal_waits_for_a_worker_leaks_no_turn(tmp_path, monkeypatch, written):
+@pytest.mark.parametrize(
+    ("case", "settled"),
+    [("during-owner-lookup", (False, "not_written")), ("after-the-write", (False, "withdrawn")),
+     ("claimed-before-the-worker-frees", (True, "claimed"))],
+    ids=["during-owner-lookup", "after-the-write", "claimed-before-the-worker-frees"],
+)
+async def test_a_second_cancel_while_the_withdrawal_waits_for_a_worker_leaks_no_turn(tmp_path, monkeypatch, case, settled):
     """Pieverse: shutdown cancels the handoff task twice while the only worker thread is busy, so its
     withdrawal is still queued at the second cancel and the run retires (clearing the shutdown mark)
-    first. Once the worker frees up the Desktop still has nothing to claim: a write that had not
-    happened never happens, and one that had is withdrawn."""
+    first. Its durable receipt then says the delivery is ``unconfirmed`` and names it. Once the worker
+    frees up, a write that had not happened never happens, one that had is withdrawn, and one the
+    Desktop claimed meanwhile stays with it; the receipt is settled to match."""
     from concurrent.futures import ThreadPoolExecutor
     from gateway.platforms import api_server as api_server_mod
     from gateway.platforms import api_server_runs as runs_mod
@@ -445,6 +451,11 @@ async def test_a_second_cancel_while_the_withdrawal_waits_for_a_worker_leaks_no_
     home, db, lease = _open_bot_chat(tmp_path, monkeypatch)
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
     adapter._session_db = db
+    persisted = []
+    adapter._run_idempotency_store.close()
+    adapter._run_idempotency_store = SimpleNamespace(
+        update_status=lambda run_id, status: persisted.append(json.loads(json.dumps(status))), close=lambda: None)
+    adapter._run_idempotency_ids.add("run-1")
     loop = asyncio.get_running_loop()
     pool = ThreadPoolExecutor(max_workers=1)
     loop.set_default_executor(pool)
@@ -455,7 +466,7 @@ async def test_a_second_cancel_while_the_withdrawal_waits_for_a_worker_leaks_no_
         busy.set()
         free.wait(5)
 
-    if not written:
+    if case == "during-owner-lookup":
         def _held_lookup(profile_home):
             _hold_the_worker()
             return real_lookup(profile_home)
@@ -470,7 +481,7 @@ async def test_a_second_cancel_while_the_withdrawal_waits_for_a_worker_leaks_no_
         task = asyncio.create_task(runs_mod._execute_run_after_live_handoff(
             adapter, launch, _api_server=api_server_mod))
         adapter._active_run_tasks["run-1"] = task
-        if written:
+        if case != "during-owner-lookup":
             await _until(lambda: adapter._run_statuses.get("run-1", {}).get("status") == "running",
                          "the run to follow its mailbox record")
             loop.run_in_executor(None, _hold_the_worker)
@@ -482,16 +493,29 @@ async def test_a_second_cancel_while_the_withdrawal_waits_for_a_worker_leaks_no_
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert adapter._run_statuses["run-1"]["status"] == "interrupted"
         assert "run-1" not in adapter._shutdown_interrupted_run_ids, "the run retired before the worker freed up"
+        receipt = persisted[-1]
+        assert (receipt["status"], receipt["delivery_status"]) == ("interrupted", "unconfirmed")
+        assert "delivered" not in receipt
+        if case == "claimed-before-the-worker-frees":
+            # The Desktop is another process: its claim needs none of this gateway's workers.
+            claimed = mailbox.claim_pending_delivery(home, real_lookup(home))
+            assert claimed["delivery_id"] == receipt["delivery_id"]
         free.set()
         await loop.run_in_executor(None, lambda: None)  # one worker, FIFO: everything queued before has run
-        tickets = [json.loads(path.read_text()) for path in (home / "runtime" / "bot_live_delivery").glob("*.json")]
-        if written:
-            assert [(t["status"], t["reason"]) for t in tickets] == [("cancelled", "withdrawn")]
+        await _until(lambda: "delivered" in persisted[-1], "the withdrawal to settle the receipt")
+        tickets = {path.stem: json.loads(path.read_text()) for path in (home / "runtime" / "bot_live_delivery").glob("*.json")}
+        if case == "during-owner-lookup":
+            assert tickets == {}, "the late handoff wrote the turn after the run ended"
         else:
-            assert tickets == [], "the late handoff wrote the turn after the run ended"
+            assert list(tickets) == [receipt["delivery_id"]]
+            expected = ("claimed", None) if settled[0] else ("cancelled", "withdrawn")
+            assert (tickets[receipt["delivery_id"]]["status"], tickets[receipt["delivery_id"]].get("reason")) == expected
         assert mailbox.claim_pending_delivery(home, real_lookup(home)) is None
+        final = persisted[-1]
+        assert final["status"] == "interrupted" and final["delivery_id"] == receipt["delivery_id"]
+        assert (final["delivered"], final["delivery_status"]) == settled
+        assert adapter._run_statuses["run-1"] == final
     finally:
         free.set()
         pool.shutdown(wait=True)

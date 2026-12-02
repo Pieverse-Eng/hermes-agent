@@ -1141,6 +1141,8 @@ class _LiveHandoff:
         self._aborted = aborted  # shutdown marks: written without the lock, read under it
         self.forbidden = False  # set once, never cleared; written without the lock
         self.state = "pending"  # -> "withdrawn" | "local" | "delivered"
+        # Chosen before any write, so a receipt can name the delivery while its outcome is open.
+        self.delivery_id = uuid.uuid4().hex
         self.home: Any = None
         self.record: Optional[Dict[str, Any]] = None
 
@@ -1187,17 +1189,30 @@ def _owner_has_turn(record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]
     return record if record is not None and record["status"] not in ("queued", "cancelled") else None
 
 
-async def _withdraw_after_cancel(withdraw: Callable[[], Optional[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
-    """Run a cancelled run's mailbox withdrawal before it ends. The job is submitted to the worker
-    pool at once and shielded, so a second cancel cannot unschedule it; that cancel, or a failure,
-    only loses the delivery facts: the run still ends terminal."""
+async def _withdraw_after_cancel(
+    self, run_id: str, delivery_id: str, withdraw: Callable[[], Optional[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Run a cancelled run's mailbox withdrawal and return the run-status delivery fields.
+
+    The job is submitted to the worker pool at once and shielded, so a second cancel cannot
+    unschedule it. When it has not reported by then (second cancel, or a failure), the run ends
+    with its delivery ``unconfirmed`` under ``delivery_id``, and a job that reports later settles
+    the same receipt: ``delivered`` true if the owner claimed the turn first, false otherwise."""
     job = asyncio.get_running_loop().run_in_executor(None, withdraw)
     try:
-        return await asyncio.shield(job)
+        return _delivery_facts(_owner_has_turn(await asyncio.shield(job)))
     except (Exception, asyncio.CancelledError):
-        job.add_done_callback(lambda done: done.cancelled() or done.exception())
         logger.warning("[api_server] live Bot Chat withdrawal did not report back", exc_info=True)
-        return None
+
+    def _settle(done: "asyncio.Future") -> None:
+        if done.cancelled() or done.exception() is not None:
+            return  # the receipt stays unconfirmed
+        current = self._run_statuses.get(run_id)
+        if current is not None:
+            self._set_run_status(run_id, str(current.get("status")), **_settled_delivery(done.result()))
+
+    job.add_done_callback(_settle)
+    return {"delivery_id": delivery_id, "delivery_status": "unconfirmed"}
 
 
 def _delivery_facts(record: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1207,7 +1222,16 @@ def _delivery_facts(record: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return {"delivered": True, "delivery_id": record["delivery_id"], "delivery_status": record["status"]}
 
 
-def _finish_undispatched_run(self, run: _RunLaunch, status: str, *, delivered: Optional[Dict[str, Any]] = None,
+def _settled_delivery(record: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Final delivery fields for a receipt that ended ``unconfirmed``."""
+    if _owner_has_turn(record) is not None:
+        return _delivery_facts(record)
+    if record is None:
+        return {"delivered": False, "delivery_status": "not_written"}
+    return {"delivered": False, "delivery_status": "withdrawn" if record.get("reason") == "withdrawn" else record["status"]}
+
+
+def _finish_undispatched_run(self, run: _RunLaunch, status: str, *, delivery: Optional[Dict[str, Any]] = None,
                              **fields: Any) -> None:
     """Terminal status/event for a run that ended before an executor took it, then the SSE
     sentinel and live-state retirement that executor's ``finally`` would have done."""
@@ -1215,7 +1239,7 @@ def _finish_undispatched_run(self, run: _RunLaunch, status: str, *, delivered: O
     if run_id in self._shutdown_interrupted_run_ids:
         # Shutdown already published "interrupted"; the cancel that follows keeps it.
         status, fields = "interrupted", {"error": "Gateway shutdown interrupted the run."}
-    fields.update(_delivery_facts(delivered))
+    fields.update(delivery or {})
     self._set_run_status(run_id, status, **fields, last_event=f"run.{status}")
     with suppress(Exception):
         run.put_event(_run_event(run_id, f"run.{status}", **fields))
@@ -1242,8 +1266,8 @@ async def _execute_run_after_live_handoff(self, run: _RunLaunch, *, _api_server)
         # The admission's worker thread outlives the cancel. Forbid delivery before waiting on any
         # worker, so it writes nothing afterwards, then take back a record it already wrote.
         gate.forbid()
-        record = await _withdraw_after_cancel(lambda: gate.withdraw()[1])
-        _finish_undispatched_run(self, run, "cancelled", delivered=_owner_has_turn(record))
+        delivery = await _withdraw_after_cancel(self, run_id, gate.delivery_id, lambda: gate.withdraw()[1])
+        _finish_undispatched_run(self, run, "cancelled", delivery=delivery)
         raise
     except Exception as exc:
         logger.exception("[api_server] run %s live Bot Chat handoff failed", run_id)
@@ -1274,12 +1298,12 @@ async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: Dict[
     run_id = run.run_id
     delivery_id = record["delivery_id"]
 
-    def _finish(status: str, *, delivered: Optional[Dict[str, Any]] = None, **fields: Any) -> None:
+    def _finish(status: str, *, delivery: Optional[Dict[str, Any]] = None, **fields: Any) -> None:
         if run_id in self._shutdown_interrupted_run_ids:
             # Shutdown already published "interrupted"; the cancel that follows must not
             # rewrite it as a plain "cancelled" (same guard as the native _execute_run).
             status, fields = "interrupted", {"error": "Gateway shutdown interrupted the run."}
-        fields.update(_delivery_facts(delivered))
+        fields.update(delivery or {})
         self._set_run_status(run_id, status, **fields, last_event=f"run.{status}")
         with suppress(Exception):
             run.put_event(_run_event(run_id, f"run.{status}", **fields))
@@ -1301,8 +1325,9 @@ async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: Dict[
                     error=record.get("error") or f"Bot Chat delivery {record['status']}",
                     **({"reason": record["reason"]} if record.get("reason") else {}))
     except asyncio.CancelledError:
-        current = await _withdraw_after_cancel(lambda: withdraw_queued_delivery(home, delivery_id))
-        _finish("cancelled", delivered=_owner_has_turn(current), completed=False, partial=False, interrupted=True)
+        delivery = await _withdraw_after_cancel(
+            self, run_id, delivery_id, lambda: withdraw_queued_delivery(home, delivery_id))
+        _finish("cancelled", delivery=delivery, completed=False, partial=False, interrupted=True)
         raise
     except Exception as exc:
         logger.exception("[api_server] run %s (live Bot Chat) failed", run_id)
