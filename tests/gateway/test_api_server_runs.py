@@ -482,8 +482,10 @@ class TestRunSessionHistory:
 
         def _capture(user_message=None, conversation_history=None, task_id=None,
                      reload_session_history=False):
+            # Upstream SessionDB stamps loaded rows ``_db_persisted`` (internal, never on the wire).
             seen["history"] = [
-                {key: value for key, value in message.items() if key != "timestamp"}
+                {key: value for key, value in message.items()
+                 if key not in {"timestamp", "_db_persisted"}}
                 for message in conversation_history
             ]
             return {"final_response": "done"}
@@ -551,8 +553,11 @@ class TestRunStatus:
         status = adapter._set_run_status("run_live", "running")
         _claim_run(adapter, "run_live")
         scope = adapter._run_owners["run_live"]
+        # Pieverse: an idempotent run without a local task is re-read from storage, so the
+        # live run's record names this process as its owner, as ``_handle_runs`` reserves it.
         adapter._run_idempotency_store.reserve(
-            scope, "shutdown-test-key", "shutdown-test-fingerprint", "run_live", status)
+            scope, "shutdown-test-key", "shutdown-test-fingerprint", "run_live", status,
+            owner_pid=adapter._run_owner_pid, owner_started=adapter._run_owner_started)
         adapter._run_idempotency_ids.add("run_live")
         adapter._run_statuses["run_done"] = {
             "object": "hermes.run", "run_id": "run_done", "status": "completed"}

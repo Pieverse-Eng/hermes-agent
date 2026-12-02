@@ -2480,8 +2480,6 @@ def init_agent(
     agent.suppress_status_output = False
 
     _set_defaults(agent, _CONTROL_STATE)
-    # A room Agent keeps the tool snapshot of its policy: no between-turns MCP refresh.
-    agent._skip_mcp_refresh = agent.public_room_policy
 
     # reasoning_content echo opt-in; switch_model / fallback / restore keep it in sync.
     agent._reasoning_echo_flag = agent._read_reasoning_echo_from_config()
@@ -2497,6 +2495,9 @@ def init_agent(
 
     _init_prompt_cache_config(agent)
     _init_turn_state(agent, run_budget_seconds)
+    # A room Agent keeps the tool snapshot of its policy: no between-turns MCP refresh.
+    # (After the turn-state defaults, which reset the flag.)
+    agent._skip_mcp_refresh = agent.public_room_policy
     _setup_logging(agent)
     _set_defaults(agent, _STREAM_STATE)
     _build_client(agent, api_key, base_url, fallback_model)

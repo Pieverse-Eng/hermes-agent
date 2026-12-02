@@ -25,15 +25,17 @@ _COOLDOWN_ROW_SQL = (
 # One forward step of get_compression_chain: the preferred continuation child of ``?``. A reset
 # fork is a separate user-visible conversation (_LISTABLE_CHILD_SQL already surfaces it as its
 # own row), so following it here would hijack the lineage tip projection onto the reset sibling
-# and make the real continuation invisible (#114271).
+# and make the real continuation invisible (#114271). Pieverse: branch/delegate markers bind to
+# the child's own parent (as _NON_CONTINUATION_CHILD_FILTER_SQL does) — a compressed branch or
+# delegate's continuation inherits its model_config, markers included, and must stay followable.
 _CHAIN_STEP_SQL = f"""
                     SELECT child.id
                     FROM sessions parent
                     JOIN sessions child ON child.parent_session_id = parent.id
                     WHERE parent.id = ?
                       AND parent.end_reason = 'compression'
-                      AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
-                      AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
+                      AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NOT child.parent_session_id
+                      AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NOT child.parent_session_id
                       AND NOT ({_RESET_CHILD_SQL.format(a='child')})
                       AND COALESCE(child.source, '') != 'tool'
                     ORDER BY

@@ -88,7 +88,7 @@ def test_primary_write_failure_never_publishes_or_replays_uncommitted_state(
     entry = store.get_or_create_session(source())
     ctx = context(entry, MessageEvent(text="task", source=source(), message_id="101"))
     before = store.get_session_metadata(entry.session_key, "adaptive_model_task")
-    original_write = store._db.replace_gateway_routing_entries
+    original_write = store._routing_db.replace_gateway_routing_entries
     calls = []
 
     def fail_primary(*args, **kwargs):
@@ -96,11 +96,11 @@ def test_primary_write_failure_never_publishes_or_replays_uncommitted_state(
 
     def post(*_):
         calls.append("scored")
-        monkeypatch.setattr(store._db, "replace_gateway_routing_entries", fail_primary)
+        monkeypatch.setattr(store._routing_db, "replace_gateway_routing_entries", fail_primary)
         raise AdaptiveScoringUnavailable("network")
 
     if failure_phase == "request":
-        monkeypatch.setattr(store._db, "replace_gateway_routing_entries", fail_primary)
+        monkeypatch.setattr(store._routing_db, "replace_gateway_routing_entries", fail_primary)
     with pytest.raises(AdaptiveResolutionError, match="persist"):
         resolve(store, ctx, post)
     saved = store.get_session_metadata(entry.session_key, "adaptive_model_task")
@@ -111,7 +111,7 @@ def test_primary_write_failure_never_publishes_or_replays_uncommitted_state(
         assert "decision" not in saved
         assert calls == ["scored"]
     assert "using auto/paid" not in caplog.text
-    monkeypatch.setattr(store._db, "replace_gateway_routing_entries", original_write)
+    monkeypatch.setattr(store._routing_db, "replace_gateway_routing_entries", original_write)
     # A later unrelated write must not flush a failed in-memory decision.
     store.set_session_metadata(entry.session_key, "unrelated", True)
     restarted = stores()
@@ -345,7 +345,7 @@ def test_failed_strict_decision_cannot_leak_through_an_older_delayed_snapshot(
     release_writer = threading.Event()
     writer_errors = []
     persist = store._persist_routing_data
-    primary_write = store._db.replace_gateway_routing_entries
+    primary_write = store._routing_db.replace_gateway_routing_entries
 
     def delayed_persist(data, generation, **kwargs):
         if threading.current_thread() is writer:
@@ -369,7 +369,7 @@ def test_failed_strict_decision_cannot_leak_through_an_older_delayed_snapshot(
     try:
         assert snapshot_taken.wait(10), "writer did not capture its routing snapshot"
         monkeypatch.setattr(
-            store._db, "replace_gateway_routing_entries", reject_primary
+            store._routing_db, "replace_gateway_routing_entries", reject_primary
         )
         assert not store.set_session_metadata(
             entry.session_key,
@@ -382,7 +382,7 @@ def test_failed_strict_decision_cannot_leak_through_an_older_delayed_snapshot(
             == request_receipt
         )
     finally:
-        monkeypatch.setattr(store._db, "replace_gateway_routing_entries", primary_write)
+        monkeypatch.setattr(store._routing_db, "replace_gateway_routing_entries", primary_write)
         release_writer.set()
         writer.join(10)
     assert not writer.is_alive(), "delayed writer did not finish"

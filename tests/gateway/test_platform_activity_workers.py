@@ -150,7 +150,7 @@ async def test_gateway_cancellation_retains_voice_transcription_worker(monkeypat
     runner._external_drain_active = False
     runner.config.stt_enabled = True
 
-    def blocking_transcription(path):
+    def blocking_transcription(path, *args, **kwargs):
         loop.call_soon_threadsafe(entered.set)
         try:
             release.wait(10)
@@ -162,7 +162,7 @@ async def test_gateway_cancellation_retains_voice_transcription_worker(monkeypat
         monkeypatch.setattr(
             transcription_tools,
             'transcribe_audio',
-            lambda path: {'success': False, 'error': 'primary unavailable'},
+            lambda path, *args, **kwargs: {'success': False, 'error': 'primary unavailable'},
         )
         monkeypatch.setattr(
             transcription_tools,
@@ -225,7 +225,7 @@ async def test_gateway_cancellation_retains_session_store_worker(monkeypatch):
     runner, _ = make_restart_runner()
     runner._external_drain_active = False
 
-    def get_or_create_session(source):
+    def get_or_create_session(source, **kwargs):
         loop.call_soon_threadsafe(entered.set)
         try:
             release.wait(10)
@@ -1147,7 +1147,7 @@ async def test_busy_inline_command_retains_residency_through_delivery(monkeypatc
     adapter._message_handler = dispatch
     monkeypatch.setattr(adapter, 'send', send)
     event = MessageEvent(
-        text='/background inspect the repository', message_type=MessageType.TEXT,
+        text='/bg inspect the repository', message_type=MessageType.TEXT,
         source=source, message_id='busy-command-delivery',
     )
 

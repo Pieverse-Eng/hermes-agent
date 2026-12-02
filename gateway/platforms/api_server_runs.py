@@ -489,18 +489,23 @@ def _cache_durable_run_status(self, scope: str, run_id: str, status: Dict[str, A
 
 def _durable_run_status(self, request: "web.Request", run_id: str) -> Dict[str, Any] | None:
     """Hydrate a scoped run status and fail stale owners closed."""
-    scope = self._run_idempotency_scope(request)
+    # The scope (a room-grant decode) is derived only when it is needed, as upstream does:
+    # an ownerless, non-durable local status is returned without it.
+    scope = None
     owner = self._run_owners.get(run_id)
-    if owner is not None and owner != scope:
-        return None
-    retention_until = _room_retention_until(request)
+    if owner is not None:
+        scope = self._run_idempotency_scope(request)
+        if owner != scope:
+            return None
     local = _local_run_status(self, run_id)
     if local is not None:
         if run_id in self._run_idempotency_ids:
-            self._run_idempotency_store.extend_retention(scope, run_id, retention_until)
+            scope = scope or self._run_idempotency_scope(request)
+            self._run_idempotency_store.extend_retention(scope, run_id, _room_retention_until(request))
         return local
+    scope = scope or self._run_idempotency_scope(request)
     return _cache_durable_run_status(
-        self, scope, run_id, _load_durable_run_status(self, scope, run_id, retention_until))
+        self, scope, run_id, _load_durable_run_status(self, scope, run_id, _room_retention_until(request)))
 
 
 async def _durable_run_status_async(self, request: "web.Request", run_id: str) -> Dict[str, Any] | None:
@@ -859,7 +864,8 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     # A client-addressed id from before a compression rotation must adopt the live tip (#98619):
     # history loads from it, the turn writes to it, and a detached delivery row persisted to it
     # is what the next same-id run consumes below.
-    if selected_session_id:
+    # Pieverse: a room Run never opens the private session DB, so it resolves no continuation tip.
+    if selected_session_id and not public_room:
         selected_session_id = await _resolve_live_session_id(self, str(selected_session_id))
     session_id = selected_session_id or run_id
     # History loads for the session the request actually selected — including one resolved from
@@ -944,7 +950,9 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
     # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
     # receipt drives this run's status, so `peer run` keeps its run_id and `peer status` still works.
-    admitted = await self._admit_to_live_bot_chat(session_id, user_message, turn_author) if selected_session_id else None
+    # Pieverse: a room Run is never a Bot Chat turn and never opens the private session DB.
+    admitted = (await self._admit_to_live_bot_chat(session_id, user_message, turn_author)
+                if selected_session_id and not public_room else None)
     if admitted is not None:
         task = self._active_run_tasks[run_id] = asyncio.create_task(
             _execute_run_via_live_owner(self, launch, *admitted, _api_server=_api_server))

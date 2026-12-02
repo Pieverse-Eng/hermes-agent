@@ -1090,7 +1090,10 @@ class TestSkillViewCollisionDetection:
         assert "REAL RESEARCH SKILL" in result["content"]
         assert json.loads(internal_raw)["success"] is False
 
-    def test_categorized_legacy_flat_markdown_remains_loadable(self, tmp_path):
+    def test_categorized_legacy_flat_markdown_remains_loadable(self, tmp_path, monkeypatch):
+        # Pieverse's CertiK gate (enabled by this module's autouse fixture) blocks legacy
+        # flat .md skills by design; this upstream test covers path resolution only.
+        monkeypatch.setenv("SKILL_SECURITY_GATE_ENABLED", "false")
         category = tmp_path / "legacy"
         category.mkdir()
         (category / "research.md").write_text(

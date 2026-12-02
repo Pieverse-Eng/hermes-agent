@@ -142,7 +142,8 @@ async def test_restart_pending_run_is_interrupted_and_never_dispatched(tmp_path)
 
 def test_stale_approval_id_cannot_approve_next_request():
     from tools import approval
-    entry = approval._ApprovalEntry({"command": "dangerous"})
+    from tools.approval_gateway_wait import _ApprovalEntry
+    entry = _ApprovalEntry({"command": "dangerous"})
     approval._gateway_queues["native-test"] = [entry]
     try:
         assert approval.resolve_gateway_approval("native-test", "once", request_id="stale") == 0
@@ -346,7 +347,9 @@ async def test_real_agent_preserves_caller_context_and_reloads_native_after_admi
             response = await cli.post("/v1/runs", json=payload)
             assert response.status == 202
             await settle(adapter, (await response.json())["run_id"])
-        expected = db.get_messages_as_conversation("chat", repair_alternation=True) if history_source == "native" else caller_history
+        # The native reload is upstream's post-admission reload, which carries durable ``_row_id``s.
+        expected = db.get_messages_as_conversation(
+            "chat", repair_alternation=True, include_row_ids=True) if history_source == "native" else caller_history
         assert observed == [expected]
     finally:
         db.close()
@@ -366,7 +369,8 @@ async def test_real_agent_lease_loss_is_interrupted_in_status_events_and_retry(t
         agent = _agent_with_db(db, session_id=kwargs["session_id"], platform="api_server")
         agent.session_prompt_tokens = agent.session_completion_tokens = agent.session_total_tokens = 0
         agent._session_turn_lease_refresh_interval = 0.01
-        def interrupt(message=None, hard_cancel=False):
+        # Upstream's lease refresher also passes ``tool_reason``.
+        def interrupt(message=None, hard_cancel=False, **_kwargs):
             agent._interrupt_requested = True
             agent._interrupt_message = message
             interrupted.set()

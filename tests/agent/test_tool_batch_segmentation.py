@@ -26,6 +26,7 @@ from agent.tool_dispatch_helpers import (
 )
 from agent.prompt_builder import STEER_MARKER_OPEN
 from tools.budget_config import BudgetConfig
+from tools.clarify_tool import mark_recommended
 from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
 
 
@@ -483,7 +484,9 @@ class TestSegmentedDispatchIntegration:
 
         assert marker.read_text() == "ready"
         assert policy_inputs == [("first", False), ("write", False), ("second", True)]
-        assert prompts == [("Which topic?", ["General", "Specific"]), ("Which post-write detail?", ["Summary", "Full"])]
+        # Each call is published alone, keeping native choices (upstream labels the first one).
+        assert prompts == [("Which topic?", mark_recommended(["General", "Specific"])),
+                           ("Which post-write detail?", mark_recommended(["Summary", "Full"]))]
         assert [message["tool_call_id"] for message in messages] == ["first", "write", "second"]
         assert json.loads(messages[2]["content"])["user_response"] == "Answer"
         assert events == [("start", "first"), ("complete", "first"), ("start", "write"), ("complete", "write"), ("start", "second"), ("complete", "second")]
@@ -498,7 +501,7 @@ class TestSegmentedDispatchIntegration:
         relay = request.getfixturevalue("clarify_relay") if managed else None
         if relay is not None:
             async def wrap(name, args, next_call):
-                return relay.ToolExecutionInterceptOutcome(await next_call(args))
+                return relay.ToolExecutionInterceptOutcome((await next_call(args)).result)
             relay.intercepts.register_tool_execution("test.clarify.approval", 1, wrap)
 
         manager = plugins.PluginManager()
@@ -509,7 +512,7 @@ class TestSegmentedDispatchIntegration:
         monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
         monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
         monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
-        monkeypatch.setattr(approval, "_get_approval_config", lambda: {"mode": "manual", "timeout": 300})
+        monkeypatch.setattr(approval_context, "_get_approval_config", lambda: {"mode": "manual", "timeout": 300})
         session_key = "clarify-stop-approval"
         session_token = approval_context.set_current_session_key(session_key)
         notified, finished = threading.Event(), threading.Event()
@@ -610,7 +613,8 @@ class TestSegmentedDispatchIntegration:
         agent._execute_tool_calls(SimpleNamespace(content="", tool_calls=calls), messages, "task-1")
 
         allowed = [call_id for call_id in questions if call_id not in blocked_ids]
-        assert prompts == [(questions[call_id]["question"], questions[call_id]["choices"], False) for call_id in allowed]
+        # A lone authorized question keeps its native choices (upstream labels the first one).
+        assert prompts == [(questions[call_id]["question"], mark_recommended(questions[call_id]["choices"]), False) for call_id in allowed]
         assert execution_inputs == list(questions.items())
         assert policy_inputs == [(call_id, args) for call_id, args in questions.items() if block_stage == "pre_tool_call" or call_id in allowed]
         assert post_inputs == list(questions.items())
@@ -703,7 +707,7 @@ class TestSegmentedDispatchIntegration:
             return args
 
         async def wrap(name, args, next_call):
-            result = await next_call(args)
+            result = (await next_call(args)).result
             return relay.ToolExecutionInterceptOutcome(json.dumps({**json.loads(result), "relay_wrapped": True}))
 
         relay.intercepts.register_tool_request("test.clarify.request", 1, False, rewrite)
@@ -788,7 +792,8 @@ class TestSegmentedDispatchIntegration:
         agent._execute_tool_calls(SimpleNamespace(content="", tool_calls=[
             _tc("clarify", '{"question":"Venue?","choices":["Hyperliquid","Lighter"],"multi_select":true}', call_id="venue"),
         ]), messages, "task-1")
-        assert prompts == [("Venue?", ["Hyperliquid", "Lighter"], True)]
+        # Native multi-select choices are kept; the "(Recommended)" label is presentation only.
+        assert prompts == [("Venue?", ["Hyperliquid (Recommended)", "Lighter"], True)]
         assert json.loads(messages[0]["content"])["user_response"] == ["Hyperliquid"]
 
     def test_oversized_clarify_batch_is_rejected_without_losing_a_question(self, agent):

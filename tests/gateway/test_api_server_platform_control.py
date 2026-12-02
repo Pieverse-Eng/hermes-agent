@@ -46,8 +46,8 @@ async def test_internal_reload_uses_service_restart_exit_code(tmp_path, monkeypa
 
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     runner, _ = make_restart_runner()
-    # The production container's shell supervisor owns the relaunch, not systemd.
-    monkeypatch.setattr(runner, "_launch_systemd_restart_shortcut", lambda: None)
+    # The production container's shell supervisor owns the relaunch, not systemd. Upstream no
+    # longer launches a systemd restart helper (exit 75 alone), so nothing needs stubbing here.
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "sk-test"}))
     adapter.gateway_runner = runner
     async with TestClient(TestServer(_make_app(adapter))) as cli:

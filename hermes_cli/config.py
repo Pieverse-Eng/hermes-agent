@@ -37,6 +37,7 @@ from hermes_cli.cli_output import line_input
 from hermes_cli.colors import Colors, color
 from hermes_cli import managed_scope
 from hermes_cli.default_soul import DEFAULT_SOUL_MD, is_legacy_template_soul
+from hermes_cli.env_format import literal_env_values_enabled, quote_literal_env_value
 from hermes_cli.secret_prompt import masked_secret_prompt
 # Managed-mode, container and HERMES_UID/GID policy live in hermes_constants (import-safe);
 # re-exported here so existing callers/patch targets keep working.
@@ -2554,7 +2555,10 @@ def _sanitize_env_lines(lines: list) -> list:
 
 
 def sanitize_env_file() -> int:
-    """Rewrite ~/.hermes/.env with normalized line formatting; returns the number of changed lines."""
+    """Rewrite ~/.hermes/.env with normalized line formatting; returns the number of changed lines.
+    Hosted literal profiles hold opaque authenticated values: never rewritten."""
+    if literal_env_values_enabled():
+        return 0
     env_path = get_env_path()
     if not env_path.exists():
         return 0
@@ -2572,9 +2576,12 @@ def sanitize_env_file() -> int:
 
 def _read_env_lines(env_path: Path) -> list:
     """Read ``.env`` lines, normalized. Explicit UTF-8 (Windows defaults to cp1252) with BOM
-    tolerance (Notepad adds one)."""
-    with open(env_path, encoding="utf-8-sig", errors="replace") as f:
-        return _sanitize_env_lines(f.readlines())
+    tolerance (Notepad adds one). Hosted literal profiles decode strictly and keep every line
+    verbatim (values are opaque data)."""
+    literal = literal_env_values_enabled()
+    with open(env_path, encoding="utf-8-sig", errors="strict" if literal else "replace") as f:
+        lines = f.readlines()
+    return lines if literal else _sanitize_env_lines(lines)
 
 
 def _write_env_lines(env_path: Path, lines: list, *, preserve_mode: bool) -> None:
@@ -2632,6 +2639,8 @@ def _check_non_ascii_credential(key: str, value: str) -> str:
 def _quote_env_value(value: str) -> str:
     """Quote .env values containing characters with special dotenv meaning. Any whitespace
     (including internal runs) is quoted so ``set -a; . file`` word-splitting keeps paths intact."""
+    if literal_env_values_enabled():
+        return quote_literal_env_value(value)
     if value == "":
         return value
     if not ("#" in value or '"' in value or "'" in value or any(c.isspace() for c in value)):
@@ -2722,8 +2731,10 @@ def save_env_value(key: str, value: str, *, update_process_env: bool = True):
     if _env_write_blocked(key, "set"):
         return
     validate_env_var_name_for_write(key)
-    value = value.replace("\n", "").replace("\r", "")
-    value = _check_non_ascii_credential(key, value)
+    if not literal_env_values_enabled():
+        value = value.replace("\n", "").replace("\r", "")
+        # Ordinary API keys / tokens retain the ASCII sanitization; literal values are opaque.
+        value = _check_non_ascii_credential(key, value)
     ensure_hermes_home()
     env_path = get_env_path()
 

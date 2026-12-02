@@ -173,10 +173,12 @@ class Pod:
         self.adapter = _make_adapter("room-fixture-key")
         if history:
             # No model call for a session title: the test records what the
-            # title model would read.
+            # title model would read. Upstream titles at the start of a turn, from the
+            # user message and the conversation so far.
             self.titles = []
             monkeypatch.setattr("agent.title_generator.maybe_auto_title",
-                                lambda *args, **kwargs: self.titles.append(args[2:4]))
+                                lambda *args, **kwargs: self.titles.append(
+                                    (args[2], json.dumps(kwargs.get("conversation_history") or []))))
         else:
             monkeypatch.setattr(self.adapter, "_ensure_session_db", lambda: None)
         self.requests, self.script = [], []
@@ -910,6 +912,8 @@ def room_agent(policy=PUBLIC_ROOM_MEMORY_POLICY, memory=None):
         public_room_policy=True, public_room_policy_id=policy, public_room_memory=memory,
         quiet_mode=True, session_id="room", tool_progress_callback=None, tool_start_callback=None,
         _current_tool=None, _touch_activity=lambda *_: None,
+        # Upstream's tool start reads the checkpoint manager for every call.
+        _checkpoint_mgr=SimpleNamespace(enabled=False),
         _tool_guardrails=SimpleNamespace(
             before_call=lambda *_: SimpleNamespace(allows_execution=True)))
 
@@ -1578,16 +1582,15 @@ async def test_a_clear_leaves_no_text_of_a_note_in_the_session_history(memory_ro
         assert "HISTORY_SENTINEL one" in json.dumps(wrote[1]["messages"])
 
         # The note exists, and its text is in one file of the pod: the room memory.
-        # The session store and the snapshots hold the room input, so the search reads them.
+        # The session store holds the room input, so the search reads it.
         assert home_files_with("HISTORY_SENTINEL") == [f"room-memory/{SQUAD_A}.json"]
         assert home_files_with(MARKER + " {") == []
         stores = home_files_with("ROOM_TEXT_SENTINEL")
         assert any(name.startswith("state.db") for name in stores)
-        assert {f"sessions/session_{body['session_id']}.json" for body in (first, second)} <= set(stores)
-        snapshot = json.loads((home / "sessions" / f"session_{first['session_id']}.json").read_text())
-        assert [call["function"]["arguments"] for message in snapshot["messages"]
-                for call in message.get("tool_calls") or []] == [
-            '{"action":"add"}', '{"action":"replace","id":"m1"}']
+        # Upstream removed the automatic JSON snapshot: even with the legacy setting on,
+        # no session file besides the store holds the room input or a memory call.
+        assert not [name for name in stores if not name.startswith("state.db")]
+        assert not list((home / "sessions").glob("session_*.json"))
         db = pod.adapter._ensure_session_db()
         sessions = (first["session_id"], second["session_id"])
         for session in sessions:
@@ -1620,8 +1623,10 @@ async def test_a_clear_leaves_no_text_of_a_note_in_the_session_history(memory_ro
         assert "HISTORY_SENTINEL" not in replay and MARKER not in replay
         fork = await client.post(f"/api/sessions/{first['session_id']}/fork", json={"id": "fork-1"})
         assert fork.status == 400 and db.get_session("fork-1") is None
-        # The title model reads the room input and the reply.
-        assert pod.titles and all(read == (ROOM_JSON, "public reply") for read in pod.titles)
+        # The title model reads the room input, and no text of a note.
+        assert pod.titles and all(text == ROOM_JSON for text, _ in pod.titles)
+        for _, conversation in pod.titles:
+            assert "HISTORY_SENTINEL" not in conversation and MARKER not in conversation
 
         # The owner clears the memory: no file of the pod holds the text now.
         assert (await (await client.delete(url)).json())["deleted"] is True
@@ -2359,12 +2364,14 @@ async def test_an_api_run_without_a_room_policy_cannot_search_a_room_session(mem
         assert "ROOM_TEXT_SENTINEL" in json.dumps(db.get_messages_as_conversation(body["session_id"]))
         db.create_session("private-chat", "api_server")
         db.append_message("private-chat", "user", "remember that we follow PRIVATE_SENTINEL")
-        search = model_reply(tool="session_search", arguments={
+        # Upstream defers session_search behind the tool-search bridge by default: the
+        # model calls it through tool_call, and the Agent dispatches the real tool.
+        search = model_reply(tool="tool_call", arguments={"calls": [{"name": "session_search", "arguments": {
             "query": "remember that we follow", "limit": 10,
             # Fields that a model or a caller could forge. Nothing reads them.
-            "include_room_sessions": True, "owner_private_chat": True})
-        read = model_reply(tool="session_search", call_id="call_2",
-                           arguments={"session_id": body["session_id"]})
+            "include_room_sessions": True, "owner_private_chat": True}}]})
+        read = model_reply(tool="tool_call", call_id="call_2", arguments={"calls": [
+            {"name": "session_search", "arguments": {"session_id": body["session_id"]}}]})
         status, requests = await pod.run(
             client, {"session_id": "agent-chat-" + str(uuid4()), "input": "What did we say?",
                      "owner_private_chat": True},

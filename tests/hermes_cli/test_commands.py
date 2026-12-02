@@ -768,6 +768,8 @@ class TestTelegramMenuCommands:
         with (
             patch("hermes_cli.commands_platforms.telegram_bot_commands", return_value=fake_core),
             patch("agent.skill_commands.get_skill_commands", return_value=fake_cmds),
+            # Isolate from bundled auto-loaded plugin commands (e.g. Pieverse /pieverse-byok).
+            patch("hermes_cli.plugins.get_plugin_commands", return_value={}),
             patch("tools.skills_tool.SKILLS_DIR", local_dir),
             patch("hermes_cli.commands_platforms._telegram_command_menu_config", return_value=menu_cfg),
         ):
@@ -804,6 +806,8 @@ class TestTelegramMenuCommands:
         with (
             patch("hermes_cli.commands_platforms.telegram_bot_commands", return_value=fake_core),
             patch("agent.skill_commands.get_skill_commands", return_value=fake_cmds),
+            # Isolate from bundled auto-loaded plugin commands (e.g. Pieverse /pieverse-byok).
+            patch("hermes_cli.plugins.get_plugin_commands", return_value={}),
             patch("tools.skills_tool.SKILLS_DIR", local_dir),
             patch("hermes_cli.commands_platforms._telegram_command_menu_config", return_value=menu_cfg),
         ):

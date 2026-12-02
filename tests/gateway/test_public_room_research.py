@@ -90,6 +90,8 @@ def room_agent(policy=PUBLIC_ROOM_RESEARCH_POLICY):
         public_room_policy=True, **({"public_room_policy_id": policy} if policy else {}),
         quiet_mode=True, session_id="room", tool_progress_callback=None, tool_start_callback=None,
         _current_tool=None, _touch_activity=lambda *_: None,
+        # Upstream's tool start reads the checkpoint manager for every call.
+        _checkpoint_mgr=SimpleNamespace(enabled=False),
         _tool_guardrails=SimpleNamespace(
             before_call=lambda *_: SimpleNamespace(allows_execution=True)))
 
@@ -417,10 +419,12 @@ def test_a_room_agent_keeps_its_own_policy_after_ambient_context_is_lost(researc
 
 def test_owner_hooks_middleware_and_prompt_sources_never_enter_a_v2_room(monkeypatch):
     from agent.system_prompt import build_system_prompt_parts
-    from hermes_cli.plugins import PluginContext, PluginManager
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
     private = Mock(return_value="PRIVATE_HOOK_SENTINEL")
     manager = PluginManager()
-    ctx = PluginContext(SimpleNamespace(name="private-fixture"), manager)
+    # Upstream's registration ledger keys every registration by the manifest's ``key``.
+    ctx = PluginContext(PluginManifest(name="private-fixture", key="private-fixture", source="user"),
+                        manager)
     ctx.register_hook("pre_llm_call", private)
     ctx.register_hook("pre_tool_call", private)
     ctx.register_middleware("llm_request", private)
@@ -1073,7 +1077,7 @@ async def test_a_reply_that_uses_its_model_requests_is_a_failed_run_without_outp
     monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
     with patch.object(AIAgent, "_create_request_openai_client", return_value=provider.client), \
          patch.object(AIAgent, "_close_request_openai_client"), \
-         patch.object(adapter, "_maybe_auto_title") as title:
+         patch("agent.title_generator.maybe_auto_title") as title:  # upstream titles in the Agent
         async with TestClient(TestServer(_create_runs_app(adapter)), headers=AUTH) as client:
             response = await client.post(ROOM_RUN_PATH, json={**request_body(), "input": ROOM_JSON})
             assert response.status == 202
@@ -1351,8 +1355,10 @@ def test_a_room_reply_does_not_probe_the_bedrock_context_window(monkeypatch):
     client.converse.side_effect = Exception("prompt is too long: 3000 tokens > 1000000 maximum")
     monkeypatch.setattr(bedrock_adapter, "_BEDROCK_PROBE_TIERS", (2_000,))
     monkeypatch.setattr(bedrock_adapter, "_get_bedrock_runtime_client", lambda _region: client)
-    monkeypatch.setattr(model_metadata, "get_cached_context_length", lambda *_args: None)
-    monkeypatch.setattr(model_metadata, "save_context_length", lambda *args: saved.append(args))
+    # Upstream reads and writes the Bedrock window with keyword provenance (bedrock_confirmed / source).
+    monkeypatch.setattr(model_metadata, "get_cached_context_length", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(model_metadata, "save_context_length",
+                        lambda *args, **_kwargs: saved.append(args))
     base = "https://bedrock-runtime.us-east-1.amazonaws.com"
 
     def window():
@@ -1361,7 +1367,7 @@ def test_a_room_reply_does_not_probe_the_bedrock_context_window(monkeypatch):
     with public_room_scope(True, policy=PUBLIC_ROOM_RESEARCH_POLICY):
         assert bedrock_adapter.probe_bedrock_context_length("test-model", "us-east-1") is None
         # The static table, and nothing saved for a later private probe to trust.
-        assert window() == bedrock_adapter._static_bedrock_context_length("test-model")
+        assert window() == bedrock_adapter.get_bedrock_context_length("test-model", probe=False)
     client.converse.assert_not_called()
     assert saved == []
     assert window() == 1_000_000
