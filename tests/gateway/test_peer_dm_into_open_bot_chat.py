@@ -422,6 +422,82 @@ async def test_a_turn_the_open_bot_chat_already_claimed_is_reported_as_delivered
         lease.release()
         db.close()
 
+
+async def _until(predicate, what):
+    for _ in range(500):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", [False, True], ids=["during-owner-lookup", "after-the-write"])
+async def test_a_second_cancel_while_the_withdrawal_waits_for_a_worker_leaks_no_turn(tmp_path, monkeypatch, written):
+    """Pieverse: shutdown cancels the handoff task twice while the only worker thread is busy, so its
+    withdrawal is still queued at the second cancel and the run retires (clearing the shutdown mark)
+    first. Once the worker frees up the Desktop still has nothing to claim: a write that had not
+    happened never happens, and one that had is withdrawn."""
+    from concurrent.futures import ThreadPoolExecutor
+    from gateway.platforms import api_server as api_server_mod
+    from gateway.platforms import api_server_runs as runs_mod
+
+    home, db, lease = _open_bot_chat(tmp_path, monkeypatch)
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    adapter._session_db = db
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    busy, free = threading.Event(), threading.Event()
+    real_lookup = mailbox.find_canonical_live_owner
+
+    def _hold_the_worker(*_args):
+        busy.set()
+        free.wait(5)
+
+    if not written:
+        def _held_lookup(profile_home):
+            _hold_the_worker()
+            return real_lookup(profile_home)
+        monkeypatch.setattr(mailbox, "find_canonical_live_owner", _held_lookup)
+    queue: asyncio.Queue = asyncio.Queue()
+    adapter._run_streams["run-1"] = queue
+    launch = runs_mod._RunLaunch(
+        adapter, "run-1", queue, "bot-chat", None, True, "ping", [], False, agent_kwargs={},
+        request_profile=None, browser_control_principal=None, browser_control_transport_family=None,
+        turn_author=AUTHOR)
+    try:
+        task = asyncio.create_task(runs_mod._execute_run_after_live_handoff(
+            adapter, launch, _api_server=api_server_mod))
+        adapter._active_run_tasks["run-1"] = task
+        if written:
+            await _until(lambda: adapter._run_statuses.get("run-1", {}).get("status") == "running",
+                         "the run to follow its mailbox record")
+            loop.run_in_executor(None, _hold_the_worker)
+        await _until(busy.is_set, "the only worker to be busy")
+        queued = pool._work_queue.qsize()
+        runs_mod._mark_shutdown_interrupted_runs(adapter, ["run-1"])
+        task.cancel()
+        await _until(lambda: pool._work_queue.qsize() > queued, "the withdrawal to queue behind the busy worker")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert adapter._run_statuses["run-1"]["status"] == "interrupted"
+        assert "run-1" not in adapter._shutdown_interrupted_run_ids, "the run retired before the worker freed up"
+        free.set()
+        await loop.run_in_executor(None, lambda: None)  # one worker, FIFO: everything queued before has run
+        tickets = [json.loads(path.read_text()) for path in (home / "runtime" / "bot_live_delivery").glob("*.json")]
+        if written:
+            assert [(t["status"], t["reason"]) for t in tickets] == [("cancelled", "withdrawn")]
+        else:
+            assert tickets == [], "the late handoff wrote the turn after the run ended"
+        assert mailbox.claim_pending_delivery(home, real_lookup(home)) is None
+    finally:
+        free.set()
+        pool.shutdown(wait=True)
+        lease.release()
+        db.close()
+
 @pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
 def test_peer_dm_reports_a_turn_queued_in_the_open_bot_chat_as_delivered(monkeypatch, capsys, as_json):
     """The queued answer means the message IS in the peer's open Bot Chat: say so, succeed, and tell

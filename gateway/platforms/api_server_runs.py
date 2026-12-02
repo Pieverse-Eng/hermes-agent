@@ -1130,14 +1130,23 @@ class _LiveHandoff:
     the turn is never written, so no Desktop can claim it. Write first: the stop takes a record
     that is still ``queued`` back as a ``cancelled`` receipt; a record the owner already claimed
     stays delivered, and the run reports that delivery instead of a cancellation.
+
+    A task cancel cannot wait for a worker thread before it acts, so it first sets ``forbidden``
+    (``forbid``) on this object, which the admission thread keeps until it exits: no write starts
+    after it, and a write already under way takes itself back.
     """
 
     def __init__(self, aborted: Callable[[], bool]):
         self.lock = threading.Lock()
         self._aborted = aborted  # shutdown marks: written without the lock, read under it
+        self.forbidden = False  # set once, never cleared; written without the lock
         self.state = "pending"  # -> "withdrawn" | "local" | "delivered"
         self.home: Any = None
         self.record: Optional[Dict[str, Any]] = None
+
+    def forbid(self) -> None:
+        """Event-loop side, never blocks: no mailbox write starts from here on."""
+        self.forbidden = True
 
     def run_here(self) -> None:
         """No live owner takes the turn: the run executes in this process unless already withdrawn."""
@@ -1147,13 +1156,17 @@ class _LiveHandoff:
 
     def deliver(self, home: Any, write: Callable[[], Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """Write the turn to the owner's mailbox unless a stop or shutdown went first (then None)."""
+        from tools.bot_live_delivery import withdraw_queued_delivery
         with self.lock:
-            if self.state == "withdrawn" or self._aborted():
-                self.state = "withdrawn"
+            if self.forbidden or self.state == "withdrawn" or self._aborted():
+                self.forbidden, self.state = True, "withdrawn"
                 return None
             record = write()
             self.state, self.home, self.record = "delivered", home, record
-            return record
+            if self.forbidden:
+                # A cancel forbade delivery while this write ran: take it back before the owner can.
+                self.record = withdraw_queued_delivery(home, record["delivery_id"]) or record
+            return self.record
 
     def withdraw(self) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Stop side, on a worker thread: ``(state, mailbox record)`` once this stop is ordered.
@@ -1161,6 +1174,7 @@ class _LiveHandoff:
         queued, else unchanged (claimed or terminal: the owner has the turn)."""
         from tools.bot_live_delivery import withdraw_queued_delivery
         with self.lock:
+            self.forbidden = True
             if self.state == "pending":
                 self.state = "withdrawn"
             if self.state != "delivered":
@@ -1174,12 +1188,15 @@ def _owner_has_turn(record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]
 
 
 async def _withdraw_after_cancel(withdraw: Callable[[], Optional[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
-    """Run a cancelled run's mailbox withdrawal before it ends. A failure, or a second cancel, only
-    loses the delivery facts: the run still ends terminal."""
+    """Run a cancelled run's mailbox withdrawal before it ends. The job is submitted to the worker
+    pool at once and shielded, so a second cancel cannot unschedule it; that cancel, or a failure,
+    only loses the delivery facts: the run still ends terminal."""
+    job = asyncio.get_running_loop().run_in_executor(None, withdraw)
     try:
-        return await asyncio.to_thread(withdraw)
+        return await asyncio.shield(job)
     except (Exception, asyncio.CancelledError):
-        logger.warning("[api_server] live Bot Chat withdrawal failed", exc_info=True)
+        job.add_done_callback(lambda done: done.cancelled() or done.exception())
+        logger.warning("[api_server] live Bot Chat withdrawal did not report back", exc_info=True)
         return None
 
 
@@ -1222,8 +1239,9 @@ async def _execute_run_after_live_handoff(self, run: _RunLaunch, *, _api_server)
         admitted = await self._admit_to_live_bot_chat(
             run.session_id, run.user_message, run.turn_author, gate=gate)
     except asyncio.CancelledError:
-        # The admission's worker thread outlives the cancel: order it before ending the run, so
-        # it writes nothing afterwards and a record it already wrote is taken back.
+        # The admission's worker thread outlives the cancel. Forbid delivery before waiting on any
+        # worker, so it writes nothing afterwards, then take back a record it already wrote.
+        gate.forbid()
         record = await _withdraw_after_cancel(lambda: gate.withdraw()[1])
         _finish_undispatched_run(self, run, "cancelled", delivered=_owner_has_turn(record))
         raise
