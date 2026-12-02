@@ -235,6 +235,44 @@ def test_guard_session_approval_short_circuits_prompt(gw_session):
             s.discard("execute_code")
 
 
+@pytest.fixture
+def api_server_run(gw_session, monkeypatch):
+    """A /v1/runs turn: the unattended api_server platform with its approval bridge (HERMES_EXEC_ASK)."""
+    monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "api_server")
+    monkeypatch.setenv("HERMES_EXEC_ASK", "1")
+    return gw_session
+
+
+def test_guard_asks_through_the_api_server_run_bridge(api_server_run):
+    """Pieverse: execute_code in a /v1/runs turn is approved by the user through the run's approval
+    bridge, as terminal commands are; approvals.unattended_mode must not deny it first."""
+    _register_resolver(api_server_run, "once")
+    res = A.check_execute_code_guard("import os; print(1)", "local")
+    assert res["approved"] is True and res.get("user_approved") is True
+
+
+def test_guard_api_server_without_the_bridge_stays_unattended(api_server_run, monkeypatch):
+    monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
+    res = A.check_execute_code_guard("import os", "local")
+    assert res["approved"] is False and "approvals.unattended_mode" in res["message"]
+
+
+@pytest.mark.parametrize("interactive", [False, True], ids=["ask-only", "inherited-interactive"])
+@pytest.mark.parametrize("mode", ["manual", "smart"])
+def test_guard_api_server_ask_flag_without_a_session_bridge_stays_unattended(
+        api_server_run, monkeypatch, mode, interactive):
+    """The gateway sets HERMES_EXEC_ASK for the whole process (and a process may inherit
+    HERMES_INTERACTIVE), but a synchronous Session Chat turn registers no approval callback:
+    unattended_mode (default deny) still decides, even when smart approval would approve."""
+    if interactive:
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: mode)
+    monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: "approve")
+    res = A.check_execute_code_guard("import os", "local")
+    assert res["approved"] is False and "approvals.unattended_mode" in res["message"]
+
+
 def test_guard_gateway_missing_notify_is_pending(gw_session):
     # No notify callback registered → backward-compat pending approval.
     res = A.check_execute_code_guard("import os", "local")
