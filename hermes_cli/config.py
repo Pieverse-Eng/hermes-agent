@@ -1521,7 +1521,47 @@ def _merge_partial_save(raw: dict, override: dict) -> dict:
     return result
 
 
-def _deep_merge(base: dict, override: dict) -> dict:
+_ADDITIVE_LIST_CONFIG_KEYS = {
+    ("plugins", "enabled"),
+    ("plugins", "disabled"),
+    ("skills", "disabled"),
+}
+
+
+def _list_item_key(value):
+    try:
+        hash(value)
+    except TypeError:
+        return (type(value).__name__, repr(value))
+    return (type(value).__name__, value)
+
+
+def _merge_unique_lists(base: list, override: list) -> list:
+    merged = []
+    seen = set()
+    for value in [*base, *override]:
+        key = _list_item_key(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(value)
+    return merged
+
+
+def _remove_list_items(values: list, removed: list) -> list:
+    removed_keys = {_list_item_key(value) for value in removed}
+    kept = []
+    seen = set()
+    for value in values:
+        key = _list_item_key(value)
+        if key in removed_keys or key in seen:
+            continue
+        seen.add(key)
+        kept.append(value)
+    return kept
+
+
+def _deep_merge(base: dict, override: dict, path: tuple = ()) -> dict:
     """Recursively merge *override* into *base*: dict-over-dict recurses (so overriding one leaf
     keeps sibling defaults), and ``None`` over a dict section is ignored.
 
@@ -1531,15 +1571,22 @@ def _deep_merge(base: dict, override: dict) -> dict:
     """
     result = base.copy()
     for key, value in override.items():
+        child_path = (*path, key)
         over_dict = isinstance(result.get(key), dict)
         if over_dict and isinstance(value, dict):
-            result[key] = _deep_merge(result[key], value)
+            result[key] = _deep_merge(result[key], value, child_path)
+        elif (
+            child_path in _ADDITIVE_LIST_CONFIG_KEYS
+            and isinstance(result.get(key), list)
+            and isinstance(value, list)
+        ):
+            result[key] = _merge_unique_lists(result[key], value)
         elif not (over_dict and value is None):
             result[key] = value
     return result
 
 
-def _strip_dotted_keys(cfg: dict, dotted_keys: set) -> Tuple[dict, set]:
+def _strip_dotted_keys(cfg: dict, dotted_keys: set, managed_config: Optional[dict] = None) -> Tuple[dict, set]:
     """Remove dotted leaf keys from *cfg* in place -> ``(cfg, keys_actually_present)``.
     ``save_config`` drops managed-scope leaves this way so a bulk write never persists a user
     value that would lose to the managed layer on the next load."""
@@ -1548,6 +1595,18 @@ def _strip_dotted_keys(cfg: dict, dotted_keys: set) -> Tuple[dict, set]:
         *parents, leaf = dotted.split(".")
         node = cfg_get(cfg, *parents)
         if isinstance(node, dict) and leaf in node:
+            value = node[leaf]
+            policy = cfg_get(managed_config or {}, *parents, leaf)
+            if (
+                (*parents, leaf) in _ADDITIVE_LIST_CONFIG_KEYS
+                and isinstance(policy, list)
+                and isinstance(value, list)
+            ):
+                kept = _remove_list_items(value, policy)
+                if kept:
+                    node[leaf] = kept
+                    stripped.add(dotted)
+                    continue
             del node[leaf]
             stripped.add(dotted)
     return cfg, stripped
@@ -2399,7 +2458,7 @@ def _strip_managed_keys_for_save(config: Dict[str, Any]) -> Dict[str, Any]:
     managed_keys = managed_scope.managed_config_keys()
     if not managed_keys:
         return config
-    config, _stripped = _strip_dotted_keys(copy.deepcopy(config), managed_keys)
+    config, _stripped = _strip_dotted_keys(copy.deepcopy(config), managed_keys, managed_scope.load_managed_config())
     if _stripped:
         print(
             f"Note: {len(_stripped)} managed setting(s) were not saved "

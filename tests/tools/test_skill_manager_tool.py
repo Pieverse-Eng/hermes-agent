@@ -7,10 +7,12 @@ import threading
 from contextlib import contextmanager
 from contextvars import copy_context
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+import tools.skills_tool as skills_tool_module
 from tools.skill_manager_tool import (
     _validate_name,
     _validate_category,
@@ -30,6 +32,16 @@ from agent.skill_utils import (
     extract_skill_description,
     parse_frontmatter,
 )
+
+
+@pytest.fixture(autouse=True)
+def _allow_certik_skill_view(monkeypatch):
+    """Skill manager tests exercise write guards and mutations, not CertiK."""
+
+    def _allow(_skill_dir, _name, *, archive=None):
+        return SimpleNamespace(allowed=True, reason="verified in test", archive=archive)
+
+    monkeypatch.setattr(skills_tool_module, "_skill_security_allows_view", _allow)
 
 
 @contextmanager

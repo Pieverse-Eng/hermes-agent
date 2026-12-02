@@ -327,6 +327,9 @@ _CREDENTIAL_FILE_NAMES = (
 # the directory itself, message for a file inside). browser-profile/ is a copy
 # of the user's Cookies / Login Data — the same credential class as auth.json.
 _READ_DENIED_DIRS = (
+    ("room-memory",
+     "is the room memory of a shared squad room and cannot be read directly.",
+     "is in the room memory of a shared squad room and cannot be read directly."),
     ("mcp-tokens",
      "is the Hermes MCP token directory and cannot be read directly.",
      "is a Hermes MCP token file and cannot be read directly."),

@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -55,6 +56,21 @@ def _symlink_category(skills_dir: Path, linked_root: Path, category: str) -> Pat
     except (OSError, NotImplementedError) as exc:
         pytest.skip(f"symlinks unavailable in test environment: {exc}")
     return external_category
+
+
+@pytest.fixture(autouse=True)
+def _allow_certik_skill_view(monkeypatch):
+    """Most skills_tool tests exercise catalog/view behavior, not CertiK.
+
+    The security gate is covered separately in test_skill_security_gate.py; keep
+    this file focused by treating temporary test skills as already verified.
+    """
+    monkeypatch.setenv("SKILL_SECURITY_GATE_ENABLED", "true")
+
+    def _allow(_skill_dir, _name, *, archive=None):
+        return SimpleNamespace(allowed=True, reason="verified in test", archive=archive)
+
+    monkeypatch.setattr(skills_tool_module, "_skill_security_allows_view", _allow)
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +343,72 @@ class TestSkillsList:
 # ---------------------------------------------------------------------------
 
 
+class TestModelHiddenSkills:
+    HIDDEN = "disable-model-invocation: true\nuser-invocable: false\n"
+
+    def test_list_hides_flagged_helpers_but_they_stay_loadable(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            wrapper = _make_skill(tmp_path, "okx")
+            _make_skill(wrapper / "vendor", "okx-agentic-wallet", frontmatter_extra=self.HIDDEN)
+            listed = json.loads(skills_list())
+            through_wrapper = json.loads(
+                skill_view("okx", file_path="vendor/okx-agentic-wallet/SKILL.md")
+            )
+            by_name = json.loads(skill_view("okx-agentic-wallet"))
+
+        names = [s["name"] for s in listed["skills"]]
+        assert "okx" in names
+        assert "okx-agentic-wallet" not in names
+        assert through_wrapper["success"] is True
+        # Explicit loads (a user's slash command, a wrapper) still resolve it.
+        assert by_name["success"] is True
+
+    def test_wrapper_outranks_same_named_hidden_helper(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            # The helper is scanned first (sorted path), then the wrapper.
+            _make_skill(tmp_path, "rootdata", frontmatter_extra=self.HIDDEN, category="a-vendor")
+            _make_skill(tmp_path, "rootdata", category="research")
+            listed = json.loads(skills_list())
+
+        matches = [s for s in listed["skills"] if s["name"] == "rootdata"]
+        assert [s["category"] for s in matches] == ["research"]
+
+
 class TestSkillView:
+    @pytest.mark.parametrize("path", ["references/api.md", "my-skill/references/api.md"])
+    def test_scoped_reference_reads_current_skill(self, tmp_path, path):
+        from tools.execution_scope import proposal_only_scope
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            root = _make_skill(tmp_path, "my-skill")
+            (root / "references").mkdir()
+            (root / "references/api.md").write_text("# Scoped reference\nVerified content.")
+            with proposal_only_scope(True):
+                result = json.loads(skill_view("my-skill", file_path=path))
+        assert result["success"] is True
+        assert "Verified content." in result["content"]
+
+    @pytest.mark.parametrize("path", ["other-skill/references/api.md", "my-skill/../references/api.md", "/my-skill/references/api.md", "my-skill/scripts/run.py", "my-skill/references/../../private.md"])
+    def test_scoped_reference_rejects_outside_or_executable_paths(self, tmp_path, path):
+        from tools.execution_scope import proposal_only_scope
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "my-skill")
+            with proposal_only_scope(True):
+                result = json.loads(skill_view("my-skill", file_path=path))
+        assert result["success"] is False
+
+    def test_scoped_reference_rejects_external_symlink(self, tmp_path):
+        from tools.execution_scope import proposal_only_scope
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            root = _make_skill(tmp_path, "my-skill")
+            (root / "references").mkdir()
+            outside = tmp_path / "outside.md"
+            outside.write_text("Private outside content")
+            (root / "references/api.md").symlink_to(outside)
+            with proposal_only_scope(True):
+                result = json.loads(skill_view("my-skill", file_path="my-skill/references/api.md"))
+        assert result["success"] is False
+        assert "Private outside content" not in json.dumps(result)
+
     def test_view_resolves_by_dir_name_and_frontmatter_name(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
             _make_skill(
@@ -442,6 +523,23 @@ class TestSkillView:
             _make_skill(tmp_path, "active-skill")
             allowed = json.loads(skill_view("active-skill"))
         assert allowed["success"] is True
+
+    def test_view_security_blocked_skill_not_loaded(self, tmp_path, monkeypatch):
+        def _block(_skill_dir, _name, *, archive=None):
+            return SimpleNamespace(allowed=False, reason="unsafe imports", archive=archive)
+
+        monkeypatch.setattr(skills_tool_module, "_skill_security_allows_view", _block)
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "blocked-skill", body="SECRET BODY")
+            raw = skill_view("blocked-skill")
+
+        result = json.loads(raw)
+        assert result["success"] is False
+        assert result["security_provider"] == "certik"
+        assert result["security_status"] == "blocked"
+        assert "unsafe imports" in result["error"]
+        assert "SECRET BODY" not in result.get("content", "")
 
     def test_view_finds_skill_in_symlinked_category_dir(self, tmp_path):
         external_root = tmp_path / "repo"
@@ -798,13 +896,39 @@ Do the legacy thing.
             raw = skill_view("legacy-skill")
 
         result = json.loads(raw)
+        assert result["success"] is False
+        assert result["security_provider"] == "certik"
+        assert result["security_status"] == "blocked"
+        assert "legacy flat .md" in result["error"]
+        assert "SKILL.md" in result["error"]
+
+    def test_legacy_flat_markdown_skill_loads_when_security_gate_disabled(
+        self, tmp_path, monkeypatch
+    ):
+        from tools.skills_tool import skill_view
+
+        monkeypatch.setenv("SKILL_SECURITY_GATE_ENABLED", "false")
+        (tmp_path / "legacy-skill.md").write_text(
+            """\
+---
+name: legacy-flat
+description: Legacy flat skill.
+---
+
+# Legacy Flat
+
+Do the legacy thing.
+""",
+            encoding="utf-8",
+        )
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            raw = skill_view("legacy-skill")
+
+        result = json.loads(raw)
         assert result["success"] is True
         assert result["name"] == "legacy-flat"
-        assert result["description"] == "Legacy flat skill."
-        assert result["tags"] == ["legacy", "flat"]
-        assert result["required_environment_variables"] == [
-            {"name": "LEGACY_KEY", "prompt": "Legacy key"}
-        ]
+        assert "Do the legacy thing." in result["content"]
 
     def test_successful_secret_capture_reloads_empty_env_placeholder(
         self, tmp_path, monkeypatch
