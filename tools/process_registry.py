@@ -28,9 +28,10 @@ _IS_LINUX = platform.system() == "Linux"
 from tools.environments.local import _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional
 
 from hermes_cli.config import get_hermes_home
+from agent.output_redaction import capture_output_redactor, StreamingSecretRedactor
 
 from tools.process_registry_notifications import format_process_notification
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
@@ -560,6 +561,8 @@ class ProcessSession:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _reader_thread: Optional[threading.Thread] = field(default=None, repr=False)
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
+    _platform_activity_release: Optional[Callable[[], None]] = field(default=None, repr=False)
+    _output_redactor: Optional[StreamingSecretRedactor] = field(default=None, repr=False)
 
     def __post_init__(self):
         # A session built without an explicit owner is owned by its own task, so ownership checks compare
@@ -1108,11 +1111,24 @@ class ProcessRegistry(ProcessCheckpointMixin):
     def _new_session(command, task_id, owner_task_id, session_key, cwd, **extra) -> ProcessSession:
         from gateway.session_context import get_session_env
 
+        # Explicit scoped output secrets (agent.output_redaction) are captured here, on the
+        # spawning thread, before any reader thread starts; the child keeps its filter after
+        # the caller's scope closes.
+        redactor = capture_output_redactor()
         return ProcessSession(
-            id=f"proc_{uuid.uuid4().hex[:12]}", command=command, task_id=task_id,
+            id=f"proc_{uuid.uuid4().hex[:12]}",
+            command=redactor.redact_text(command) if redactor else command, task_id=task_id,
             owner_task_id=owner_task_id, session_key=session_key, cwd=cwd,
             parent_session_id=get_session_env("HERMES_SESSION_ID", ""),
-            started_at=time.time(), **extra)
+            started_at=time.time(), _output_redactor=redactor, **extra)
+
+    @staticmethod
+    def _release_platform_activity(session: ProcessSession) -> None:
+        """Release the hosted platform lease reservation this session holds, once."""
+        release_activity = session._platform_activity_release
+        session._platform_activity_release = None
+        if release_activity is not None:
+            release_activity()
 
     @staticmethod
     def _env_temp_dir(env: Any) -> str:
@@ -1207,6 +1223,17 @@ class ProcessRegistry(ProcessCheckpointMixin):
 
         safe_command = _rewrite_bg(command)
         session = self._new_session(command, task_id, owner_task_id, session_key, _resolve_safe_cwd(cwd or os.getcwd()))
+        from gateway.platform_activity import reserve_platform_activity
+        session._platform_activity_release = reserve_platform_activity()
+        try:
+            return self._spawn_local_session(session, safe_command, env_vars, use_pty)
+        except Exception:
+            self._release_platform_activity(session)
+            raise
+
+    def _spawn_local_session(self, session: ProcessSession, safe_command: str, env_vars: dict,
+                             use_pty: bool) -> ProcessSession:
+        """PTY-or-pipe spawn body of :meth:`spawn_local` for an already-created session."""
         pty_scope_attempted = False
         if use_pty:
             try:
@@ -1288,7 +1315,14 @@ class ProcessRegistry(ProcessCheckpointMixin):
         session.notify_on_complete = notify_on_complete
         if output_so_far:
             session.append_output(output_so_far)
-        self._track_started(session, self._reader_loop, f"proc-reader-{session.id}")
+        # Detached work keeps the hosted platform lease until it finishes.
+        from gateway.platform_activity import reserve_platform_activity
+        session._platform_activity_release = reserve_platform_activity()
+        try:
+            self._track_started(session, self._reader_loop, f"proc-reader-{session.id}")
+        except Exception:
+            self._release_platform_activity(session)
+            raise
         return session
 
     def spawn_via_env(
@@ -1298,7 +1332,13 @@ class ProcessRegistry(ProcessCheckpointMixin):
         The command is wrapped to capture its in-sandbox PID and redirect output to a
         log file that later execute() calls poll. No live pipe or stdin, but it runs in
         the correct sandbox context."""
+        if capture_output_redactor() is not None:
+            # Non-local backends first write raw output to a sandbox log file.
+            # Managed Hosted scopes use local processes with pre-buffer filtering.
+            raise ValueError('Scoped credential background output requires local execution')
         session = self._new_session(command, task_id, owner_task_id, session_key, cwd, env_ref=env, pid_scope="sandbox")
+        from gateway.platform_activity import reserve_platform_activity
+        session._platform_activity_release = reserve_platform_activity()
         temp_dir = self._env_temp_dir(env)
         log_path, pid_path, exit_path = (f"{temp_dir}/hermes_bg_{session.id}.{ext}" for ext in ("log", "pid", "exit"))
         q = shlex.quote
@@ -1322,6 +1362,7 @@ class ProcessRegistry(ProcessCheckpointMixin):
         if session.exited:
             with self._lock:
                 self._prune_if_needed()
+            self._release_platform_activity(session)
         else:
             self._track_started(
                 session, self._env_poller_loop, f"proc-poller-{session.id}", (env, log_path, pid_path, exit_path))
@@ -1426,6 +1467,8 @@ class ProcessRegistry(ProcessCheckpointMixin):
             tail = decoder.decode(b"", final=True)
             if tail:
                 append(tail)
+            # End of stream: flush the scoped output filter (a held partial match is plain text).
+            self._ingest_output(session, "", final=True)
         try:
             wait()
         except Exception as e:
@@ -1573,8 +1616,18 @@ class ProcessRegistry(ProcessCheckpointMixin):
             session, decoder, lambda t: self._ingest_output(session, t), "PTY",
             pty.wait, lambda: pty.exitstatus if hasattr(pty, 'exitstatus') else -1)
 
-    def _ingest_output(self, session: ProcessSession, text: str) -> None:
+    def _ingest_output(self, session: ProcessSession, text: str, *, final: bool = False) -> None:
         """Buffer a freshly-read chunk, then scan watch patterns and stream it live."""
+        # Sanitize before every consumer: the buffer, live UI, watch matches,
+        # poll/log/wait and completion notifications share this same stream.
+        if session._output_redactor is not None:
+            if final:
+                # Metadata can outlive the output stream and its secret set.
+                session.watch_patterns = [session._output_redactor.redact_text(value)
+                                          for value in session.watch_patterns]
+            text = session._output_redactor.feed(text, final=final)
+        if not text:
+            return
         session.append_output(text)
         self._check_watch_patterns(session, text)
         self._emit_output(session, text)
@@ -1628,6 +1681,7 @@ class ProcessRegistry(ProcessCheckpointMixin):
             _redact_process_result(notification)
             self.completion_queue.put(notification)
         session._completion_event.set()
+        self._release_platform_activity(session)
         return was_running
 
     @staticmethod
@@ -2393,6 +2447,31 @@ class ProcessRegistry(ProcessCheckpointMixin):
         """Whether ANY background process is running — scale-to-zero must not
         suspend a gateway with live background work or the process is lost."""
         return self._any_running(lambda s: True)
+
+    def retain_running_with_platform_activity(self, lease) -> int:
+        """Attach recovered live processes to one newly admitted hosted lease."""
+        with self._lock:
+            sessions = [
+                session
+                for session in self._running.values()
+                if not session.exited and session._platform_activity_release is None
+            ]
+
+        retained = 0
+        for session in sessions:
+            release = lease.reserve()
+            with self._lock:
+                current = self._running.get(session.id)
+                if (
+                    current is session
+                    and not session.exited
+                    and session._platform_activity_release is None
+                ):
+                    session._platform_activity_release = release
+                    retained += 1
+                    continue
+            release()
+        return retained
 
     def snapshot_running_ids(self, task_id: str) -> frozenset[str]:
         """Running IDs owned by ``task_id`` — a turn-boundary marker: on timeout

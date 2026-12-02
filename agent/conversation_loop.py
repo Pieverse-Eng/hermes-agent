@@ -1375,6 +1375,8 @@ class _LoopState:
     # a consecutive-ineffective-attempt backstop, rearmed only after a provider response
     # reports a prompt below threshold.
     max_compression_attempts: Any
+    # Request-only line before this turn's user message (a memory room's notes); fixed for the turn.
+    inference_only_user_prefix: Any = None
     api_call_count: int = 0
     final_response: Any = None
     interrupted: bool = False
@@ -1467,6 +1469,8 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
 
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
+    from tools.execution_scope import PUBLIC_ROOM_MODEL_BUDGET_ERROR, PublicRoomModelBudgetExceeded
+
     while s.retry_count < s.max_retries:
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
         if _ng.action == "return":
@@ -1485,6 +1489,24 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[Dict[str, Any]]:
         except InterruptedError:
             if _run_phase(handle_api_interrupt, agent, s).action == "break":
                 return None
+        except PublicRoomModelBudgetExceeded:
+            # A room reply used all of its model requests, retries
+            # included, and Hermes did not send the request over the cap.
+            # Stop here: no retry, no fallback and no text for the room.
+            if s.thinking_spinner:
+                s.thinking_spinner.stop("")
+                s.thinking_spinner = None
+            if agent.thinking_callback:
+                agent.thinking_callback("")
+            agent._persist_session(s.messages, s.conversation_history)
+            return {
+                "final_response": None,
+                "messages": s.messages,
+                "api_calls": s.api_call_count,
+                "completed": False,
+                "failed": True,
+                "error": PUBLIC_ROOM_MODEL_BUDGET_ERROR,
+            }
         except Exception as api_error:
             _ae = _run_phase(handle_api_error, agent, s, api_error=api_error)
             if _ae.action == "return":
@@ -1508,6 +1530,7 @@ def _run_conversation_turn(
     persist_user_platform_id: Optional[str] = None,
     turn_author: Optional[Dict[str, Any]] = None,
     moa_config: Optional[dict[str, Any]] = None,
+    inference_only_user_prefix: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run a complete conversation with tool calling until completion; returns the result dict.
 
@@ -1574,6 +1597,7 @@ def _run_conversation_turn(
     s = _LoopState(
         system_message=system_message, moa_config=moa_config,
         max_compression_attempts=getattr(agent, "max_compression_attempts", 3),
+        inference_only_user_prefix=inference_only_user_prefix,
         **{f.name: getattr(_ctx, f.name.lstrip("_")) for f in fields(_LoopState) if f.name in _CTX_FIELDS},
     )
     # Opt-in runtime: api_mode == codex_app_server hands the whole turn to the codex
@@ -1665,6 +1689,7 @@ def run_conversation(
     persist_user_platform_id: Optional[str] = None,
     moa_config: Optional[dict[str, Any]] = None,
     turn_author: Optional[Dict[str, Any]] = None,
+    inference_only_user_prefix: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run one turn (see ``_run_conversation_turn``) and export the current-turn boundary.
 
@@ -1672,9 +1697,27 @@ def run_conversation(
     tool-limit, preflight timeout, codex runtime — passes through here, so the
     ``{turn_id, current_turn_user_idx}`` pair is stamped beside the exact ``messages`` it
     addresses, after every history rewrite including post-turn micro-compaction.
+
+    ``inference_only_user_prefix``: optional line that each model request of this turn sends
+    before the current user message, and that nothing else gets. It is never part of
+    ``messages``: it is not stored (neither as content nor as an ``api_content`` sidecar), not
+    returned in the transcript and not summarized. A memory room sends the notes of its squad
+    this way, so a clear of those notes leaves no copy in the session history.
     """
     from agent.turn_context import export_current_turn_boundary
+    from tools.execution_scope import PublicRoomBudget, is_public_room_scope
     from tools.vision_tools_history_budget import native_turn_images
+
+    if getattr(agent, "public_room_policy", False) is True or is_public_room_scope():
+        from gateway.public_room import RoomMoaUnsupported, require_room_runtime, room_moa_turn
+        require_room_runtime(agent.api_mode, provider=agent.provider, base_url=agent.base_url)
+        # A one-shot MoA turn sends a request to each reference model outside
+        # the count below: a room refuses it before any request.
+        if moa_config is not None or room_moa_turn(user_message):
+            raise RoomMoaUnsupported()
+        # One conversation is one room reply: its budget of tool calls and of
+        # model requests starts here.
+        agent.public_room_budget = PublicRoomBudget()
 
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
@@ -1693,6 +1736,7 @@ def run_conversation(
             persist_user_platform_id=persist_user_platform_id,
             moa_config=moa_config,
             turn_author=turn_author,
+            inference_only_user_prefix=inference_only_user_prefix,
         )
     result = export_current_turn_boundary(agent, result, user_message)
     _close_durable_failed_turn(agent, result)

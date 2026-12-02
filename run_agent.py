@@ -1330,7 +1330,10 @@ class AIAgent(
         self._executing_tools = True  # allow _vprint during tool execution even with stream consumers
         try:
             with scoped_connection_surface(agent_connection_surface(self)):
-                if len(tool_calls) <= 1:
+                # Keep prequeued questions in the sequential dispatcher, which
+                # combines only homogeneous clarification segments. Mixed batches
+                # retain intervening tools as policy and side-effect barriers.
+                if len(tool_calls) <= 1 or sum(tc.function.name == "clarify" for tc in tool_calls) > 1:
                     self._execute_tool_calls_sequential(*args)
                 else:
                     from agent.tool_dispatch_helpers import _plan_tool_batch_segments

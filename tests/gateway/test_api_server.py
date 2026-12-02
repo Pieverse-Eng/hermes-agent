@@ -14,6 +14,7 @@ Tests cover:
 
 import asyncio
 import json
+import threading
 import time
 import types
 import uuid
@@ -473,6 +474,63 @@ class TestAgentExecution:
         assert mock_agent._gateway_turn_process_task_id == ""
         assert mock_agent._gateway_turn_process_baseline == frozenset()
 
+    @pytest.mark.asyncio
+    async def test_cancel_keeps_platform_lease_until_executor_stops(self, adapter):
+        """Cancelling the wrapper must not expose a still-running worker to reclaim."""
+        entered = asyncio.Event()
+        release = threading.Event()
+        exited = threading.Event()
+        loop = asyncio.get_running_loop()
+        mock_agent = MagicMock()
+        lease = MagicMock()
+        lease.active = True
+        lease.finish = AsyncMock()
+        worker_leases = []
+
+        def _run(**_kwargs):
+            from gateway.platform_activity import current_platform_activity_lease
+            worker_leases.append(current_platform_activity_lease())
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                release.wait(timeout=5)
+                return {"final_response": "done"}
+            finally:
+                exited.set()
+
+        mock_agent.run_conversation.side_effect = _run
+        mock_agent.session_prompt_tokens = 0
+        mock_agent.session_completion_tokens = 0
+        mock_agent.session_total_tokens = 0
+
+        with (
+            patch.object(adapter, "_create_agent", return_value=mock_agent),
+            patch(
+                "gateway.platform_activity.begin_platform_activity",
+                new=AsyncMock(return_value=lease),
+            ),
+        ):
+            task = asyncio.create_task(
+                adapter._run_agent(user_message="hello", conversation_history=[])
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                task.cancel()
+                await asyncio.sleep(0)
+                # A second cancellation must not punch through the cleanup wait
+                # and release residency while the executor thread still runs.
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+                lease.finish.assert_not_awaited()
+            finally:
+                release.set()
+
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert exited.is_set()
+            assert worker_leases == [lease]
+            lease.finish.assert_awaited_once_with()
+
 
 class TestRelayMetadataForwarding:
     @pytest.mark.asyncio
@@ -897,6 +955,7 @@ class TestCapabilitiesEndpoint:
             assert data["runtime"]["split_runtime"] is False
             assert data["features"]["chat_completions"] is True
             assert data["features"]["run_status"] is True
+            assert data["features"]["live_proposal_only"] is True
             assert data["features"]["run_events_sse"] is True
             assert data["features"]["runs_idempotency"]["supported"] is True
             assert data["features"]["runs_idempotency"]["durable"] is True
@@ -2907,6 +2966,47 @@ class TestDirectModelRequestsGate:
         assert mock_run.call_args.kwargs.get("requested_model") == "openai/gpt-5"
 
 
+
+
+class TestAdaptiveModelCompatibility:
+    @pytest.mark.parametrize("configured", ["auto/adaptive", "pieverse/auto/adaptive"])
+    def test_api_server_maps_adaptive_default_to_existing_paid_selector(
+        self, monkeypatch, configured
+    ):
+        captured = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        _patch_create_agent_runtime(monkeypatch, captured, FakeAgent)
+        monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda: configured)
+        adapter = APIServerAdapter(PlatformConfig(enabled=True))
+        monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+
+        adapter._create_agent(session_id="api-session")
+
+        assert captured["model"] == "auto/paid"
+
+    def test_api_server_preserves_explicit_fixed_request_model(self, monkeypatch):
+        captured = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        _patch_create_agent_runtime(monkeypatch, captured, FakeAgent)
+        monkeypatch.setattr(
+            "gateway.run._resolve_gateway_model", lambda: "auto/adaptive"
+        )
+        adapter = APIServerAdapter(PlatformConfig(enabled=True))
+        monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+
+        adapter._create_agent(
+            session_id="api-session", requested_model="fixed/model"
+        )
+
+        assert captured["model"] == "fixed/model"
 
 
 # ---------------------------------------------------------------------------

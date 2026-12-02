@@ -92,7 +92,7 @@ def telegram_bot_commands(*, include_plugins: bool = True) -> list[tuple[str, st
     selected bare); plugin commands needing arguments are excluded (may lack a no-arg fallback)."""
     pairs = [(cmd.name, cmd.description) for cmd in _gateway_available_commands()]
     if include_plugins:
-        pairs += [(n, d) for n, d, hint in _iter_plugin_command_entries()
+        pairs += [(n, d) for n, d, hint in _iter_plugin_command_entries(platform="telegram")
                   if not _requires_argument(hint)]
     return [(tg, _normalize_telegram_desc(desc)) for name, desc in pairs if (tg := _sanitize_telegram_name(name))]
 
@@ -257,13 +257,11 @@ def _collect_gateway_skill_entries(
         return _clamp_command_names(out, reserved_names)
 
     def _plugin_rows():
-        from hermes_cli.plugins import get_plugin_commands
-        plugin_cmds = get_plugin_commands()
-        for cmd_name in sorted(plugin_cmds):
-            meta = plugin_cmds[cmd_name]
-            if platform == "telegram" and _requires_argument(str(meta.get("args_hint") or "")):
+        # Platform-scoped plugin commands surface only on their own platforms' menus.
+        for cmd_name, cmd_desc, args_hint in sorted(_iter_plugin_command_entries(platform=platform)):
+            if platform == "telegram" and _requires_argument(args_hint):
                 continue
-            yield cmd_name, meta.get("description", "Plugin command"), ""
+            yield cmd_name, cmd_desc or "Plugin command", ""
 
     plugin_entries = _entries(_plugin_rows())
     reserved_names.update(n for n, *_rest in plugin_entries)
@@ -382,7 +380,7 @@ _SLACK_RESERVED_COMMANDS = frozenset({
 # parity test reads this set. Aliases are never pinned ahead of canonicals.
 _SLACK_VIA_HERMES_ONLY = frozenset({
     "topup", "moa", "debug", "egress", "init", "version", "diff", "update", "heartbeat",
-    "refine", "review", "pause", "whoami", "platform", "insights", "login"})
+    "refine", "review", "pause", "whoami", "platform", "insights", "login", "pieverse-byok"})
 
 
 def _sanitize_slack_name(raw: str) -> str:
@@ -399,7 +397,8 @@ def slack_native_slashes() -> list[tuple[str, str, str]]:
     wanted = [(cmd.name, cmd.description, cmd.args_hint or "") for cmd in available]
     wanted += [(alias, f"Alias for /{cmd.name} — {cmd.description}", cmd.args_hint or "")
                for cmd in available for alias in cmd.aliases]
-    wanted += [(name, desc, hint or "") for name, desc, hint in _iter_plugin_command_entries()]
+    wanted += [(name, desc, hint or "")
+               for name, desc, hint in _iter_plugin_command_entries(platform="slack")]
 
     entries: list[tuple[str, str, str]] = [
         ("hermes", "Talk to Hermes or run a subcommand", "[subcommand] [args]")]
@@ -435,6 +434,6 @@ def slack_subcommand_map() -> dict[str, str]:
     mapping: dict[str, str] = {
         name: f"/{name}"
         for cmd in _gateway_available_commands() for name in (cmd.name, *cmd.aliases)}
-    for name, _description, _args_hint in _iter_plugin_command_entries():
+    for name, _description, _args_hint in _iter_plugin_command_entries(platform="slack"):
         mapping.setdefault(name, f"/{name}")
     return mapping

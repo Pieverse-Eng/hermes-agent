@@ -12,7 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
 from tests.gateway.test_api_server_runs import _make_adapter
-from tests.gateway.test_api_server_native_runs import RecordingAgent, settle
+from tests.gateway.test_api_server_native_runs import RecordingAgent, _bare_request, settle
 
 
 def app_for(adapter):
@@ -128,7 +128,7 @@ async def test_lookup_services_the_event_loop_while_sqlite_is_locked(
     store._conn.execute("PRAGMA busy_timeout=5000")
     run_id = "run_" + "b" * 32
     store.reserve(
-        adapter._run_idempotency_scope(None), "key", "fingerprint", run_id,
+        adapter._run_idempotency_scope(_bare_request()), "key", "fingerprint", run_id,
         {"run_id": run_id, "status": "running" if blocked_operation == "owner_reconciliation" else "completed"},
         owner_pid=0,
     )
@@ -197,7 +197,7 @@ async def test_lookup_does_not_overwrite_completion_with_an_in_flight_snapshot(t
     adapter._run_idempotency_store.close()
     store = adapter._run_idempotency_store = RunIdempotencyStore(str(tmp_path / "runs.db"))
     run_id = "run_" + "d" * 32
-    scope = adapter._run_idempotency_scope(None)
+    scope = adapter._run_idempotency_scope(_bare_request())
     store.reserve(
         scope, "key", "fingerprint", run_id,
         {"run_id": run_id, "status": "running"}, owner_pid=os.getpid(),

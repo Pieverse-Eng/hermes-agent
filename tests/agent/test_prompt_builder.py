@@ -255,14 +255,40 @@ class TestParseSkillFile:
 
 class TestBuildSkillsSystemPrompt:
     @pytest.fixture(autouse=True)
-    def _clear_skills_cache(self):
+    def _clear_skills_cache(self, monkeypatch):
         """Ensure the in-process skills prompt cache doesn't leak between tests."""
-        from agent.prompt_builder import clear_skills_system_prompt_cache
+        prompt_globals = build_skills_system_prompt.__globals__
+        clear_skills_system_prompt_cache = prompt_globals[
+            "clear_skills_system_prompt_cache"
+        ]
+        monkeypatch.setitem(
+            prompt_globals,
+            "_skill_security_allows_prompt_include",
+            lambda _skill_dir: True,
+        )
         clear_skills_system_prompt_cache(clear_snapshot=True)
         yield
         clear_skills_system_prompt_cache(clear_snapshot=True)
 
 
+
+    def test_excludes_skill_blocked_by_security_gate(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "coding" / "blocked-skill"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: blocked-skill\ndescription: Blocked by CertiK\n---\n"
+        )
+        monkeypatch.setitem(
+            build_skills_system_prompt.__globals__,
+            "_skill_security_allows_prompt_include",
+            lambda _skill_dir: False,
+        )
+
+        result = build_skills_system_prompt()
+
+        assert "blocked-skill" not in result
+        assert result == ""
 
     def test_deduplicates_skills(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -297,6 +323,154 @@ class TestBuildSkillsSystemPrompt:
         assert "Write threads" in full
 
 
+
+    def test_snapshot_fast_path_excludes_inactive_environment_skills(
+        self, monkeypatch, tmp_path
+    ):
+        """Disk snapshots must preserve and apply the environments filter."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr("agent.skill_utils._detect_environment", lambda _env: False)
+
+        general_skill = tmp_path / "skills" / "general" / "always-on"
+        general_skill.mkdir(parents=True)
+        (general_skill / "SKILL.md").write_text(
+            "---\nname: always-on\ndescription: Always visible\n---\n"
+        )
+
+        kanban_skill = tmp_path / "skills" / "devops" / "kanban-worker"
+        kanban_skill.mkdir(parents=True)
+        (kanban_skill / "SKILL.md").write_text(
+            "---\n"
+            "name: kanban-worker\n"
+            "description: Handle kanban work\n"
+            "environments: [kanban]\n"
+            "---\n"
+        )
+
+        first = build_skills_system_prompt()
+        assert "always-on" in first
+        assert "kanban-worker" not in first
+
+        prompt_globals = build_skills_system_prompt.__globals__
+        prompt_globals["clear_skills_system_prompt_cache"](clear_snapshot=False)
+        monkeypatch.setitem(
+            prompt_globals,
+            "_parse_skill_file",
+            lambda _skill_file: pytest.fail("snapshot fast path should be used"),
+        )
+
+        second = build_skills_system_prompt()
+        assert "always-on" in second
+        assert "kanban-worker" not in second
+
+    @staticmethod
+    def _wrapper_with_hidden_helper(skills_root):
+        wrapper = skills_root / "venues" / "okx"
+        helper = wrapper / "vendor" / "okx-agentic-wallet"
+        helper.mkdir(parents=True)
+        (wrapper / "SKILL.md").write_text("---\nname: okx\ndescription: OKX wrapper\n---\n")
+        (helper / "SKILL.md").write_text(
+            "---\n"
+            "name: okx-agentic-wallet\n"
+            "description: Vendored wallet reference\n"
+            "disable-model-invocation: true\n"
+            "user-invocable: false\n"
+            "---\n"
+        )
+
+    def test_excludes_model_hidden_skills_on_scan_and_snapshot(self, monkeypatch, tmp_path):
+        """Skills marked disable-model-invocation stay out of the index on both paths."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self._wrapper_with_hidden_helper(tmp_path / "skills")
+
+        first = build_skills_system_prompt()
+        assert "okx" in first
+        assert "okx-agentic-wallet" not in first
+
+        prompt_globals = build_skills_system_prompt.__globals__
+        prompt_globals["clear_skills_system_prompt_cache"](clear_snapshot=False)
+        monkeypatch.setitem(
+            prompt_globals,
+            "_parse_skill_file",
+            lambda _skill_file: pytest.fail("snapshot fast path should be used"),
+        )
+
+        second = build_skills_system_prompt()
+        assert "okx" in second
+        assert "okx-agentic-wallet" not in second
+
+    def test_excludes_model_hidden_skills_from_external_dirs(self, monkeypatch, tmp_path):
+        """External skill dirs apply the same disable-model-invocation filter."""
+        hermes_home = tmp_path / "home"
+        (hermes_home / "skills").mkdir(parents=True)
+        external = tmp_path / "external"
+        self._wrapper_with_hidden_helper(external)
+        (hermes_home / "config.yaml").write_text(
+            f"skills:\n  external_dirs:\n    - {external}\n"
+        )
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        first = build_skills_system_prompt()
+        assert "okx" in first
+        assert "okx-agentic-wallet" not in first
+
+        build_skills_system_prompt.__globals__["clear_skills_system_prompt_cache"](
+            clear_snapshot=False
+        )
+        second = build_skills_system_prompt()
+        assert "okx" in second
+        assert "okx-agentic-wallet" not in second
+
+    def test_snapshot_from_before_the_flag_is_rebuilt(self, monkeypatch, tmp_path):
+        """A snapshot written without the flag must not keep serving hidden skills."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self._wrapper_with_hidden_helper(tmp_path / "skills")
+        prompt_globals = build_skills_system_prompt.__globals__
+        current_version = prompt_globals["_SKILLS_SNAPSHOT_VERSION"]
+        current_flag = prompt_globals["skill_model_invocable"]
+
+        # Simulate the previous release: older snapshot version, flag ignored.
+        monkeypatch.setitem(prompt_globals, "_SKILLS_SNAPSHOT_VERSION", current_version - 1)
+        monkeypatch.setitem(prompt_globals, "skill_model_invocable", lambda _frontmatter: True)
+        assert "okx-agentic-wallet" in build_skills_system_prompt()
+
+        monkeypatch.setitem(prompt_globals, "_SKILLS_SNAPSHOT_VERSION", current_version)
+        monkeypatch.setitem(prompt_globals, "skill_model_invocable", current_flag)
+        prompt_globals["clear_skills_system_prompt_cache"](clear_snapshot=False)
+        assert "okx-agentic-wallet" not in build_skills_system_prompt()
+
+    def test_snapshot_keeps_environment_skill_description_for_later_activation(
+        self, monkeypatch, tmp_path
+    ):
+        """An inactive environment should not write a lossy snapshot entry."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr("agent.skill_utils._detect_environment", lambda _env: False)
+
+        skill_dir = tmp_path / "skills" / "devops" / "kanban-worker"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\n"
+            "name: kanban-worker\n"
+            "description: Handle kanban work\n"
+            "environments: [kanban]\n"
+            "---\n"
+        )
+
+        first = build_skills_system_prompt()
+        assert "kanban-worker" not in first
+
+        prompt_globals = build_skills_system_prompt.__globals__
+        prompt_globals["clear_skills_system_prompt_cache"](clear_snapshot=False)
+        monkeypatch.setattr("agent.skill_utils._detect_environment", lambda _env: True)
+        monkeypatch.setitem(
+            prompt_globals,
+            "_parse_skill_file",
+            lambda _skill_file: pytest.fail("snapshot fast path should be used"),
+        )
+
+        second = build_skills_system_prompt()
+        assert "kanban-worker" in second
+        assert "Handle kanban work" in second
 
     def test_excludes_disabled_skills(self, monkeypatch, tmp_path):
         """Skills in the user's disabled list should not appear in the system prompt."""
@@ -898,8 +1072,16 @@ class TestSkillShouldShow:
 
 class TestBuildSkillsSystemPromptConditional:
     @pytest.fixture(autouse=True)
-    def _clear_skills_cache(self):
-        from agent.prompt_builder import clear_skills_system_prompt_cache
+    def _clear_skills_cache(self, monkeypatch):
+        prompt_globals = build_skills_system_prompt.__globals__
+        clear_skills_system_prompt_cache = prompt_globals[
+            "clear_skills_system_prompt_cache"
+        ]
+        monkeypatch.setitem(
+            prompt_globals,
+            "_skill_security_allows_prompt_include",
+            lambda _skill_dir: True,
+        )
         clear_skills_system_prompt_cache(clear_snapshot=True)
         yield
         clear_skills_system_prompt_cache(clear_snapshot=True)

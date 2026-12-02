@@ -1953,6 +1953,8 @@ class TestInstallPathSafety:
     ):
         import tools.skills_hub as hub
         from tools.skills_guard import ScanResult
+        from tools.skills_hub_install import install_from_quarantine, uninstall_skill
+        from tools.skills_hub_models import SkillBundle
 
         quarantine_root = isolated_skills_dir / ".hub" / "quarantine"
         quarantine_root.mkdir(parents=True)
@@ -1960,7 +1962,7 @@ class TestInstallPathSafety:
         q_dir.mkdir()
         (q_dir / "SKILL.md").write_text("---\nname: demo-skill\n---\n")
 
-        bundle = hub.SkillBundle(
+        bundle = SkillBundle(
             name="demo-skill",
             files={"SKILL.md": "---\nname: demo-skill\n---\n"},
             source="community",
@@ -1980,10 +1982,10 @@ class TestInstallPathSafety:
             lambda skill_dir: forgotten.append(skill_dir),
         )
 
-        install_dir = hub.install_from_quarantine(
+        install_dir = install_from_quarantine(
             q_dir, "demo-skill", "", bundle, scan_result,
         )
-        ok, _msg = hub.uninstall_skill("demo-skill")
+        ok, _msg = uninstall_skill("demo-skill")
 
         assert install_dir == isolated_skills_dir / "demo-skill"
         assert ok is True

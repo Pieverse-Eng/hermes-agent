@@ -17,7 +17,8 @@ from hermes_constants import get_hermes_home
 from tools.registry import registry, tool_error
 from hermes_cli.config import cfg_get
 from agent.skill_utils import (
-    EXCLUDED_SKILL_DIRS as _EXCLUDED_SKILL_DIRS, is_skill_support_path as _is_skill_support_path)
+    EXCLUDED_SKILL_DIRS as _EXCLUDED_SKILL_DIRS, is_skill_support_path as _is_skill_support_path,
+    skill_model_invocable, extract_skill_conditions)
 from tools.skills_tool_setup import (  # noqa: F401
     SkillReadinessStatus, _build_setup_note, _capture_required_environment_variables,
     _get_required_environment_variables, _is_env_var_persisted, _is_remote_env_backend)
@@ -32,30 +33,45 @@ from tools.skill_provenance import is_background_review
 logger = logging.getLogger(__name__)
 
 # Per-session discovery cache: {cache_key: (signature, timestamp, skills_list)}. Signature =
-# per-dir max mtime of the dir and its immediate children (add/remove inside a category does
-# NOT bump the root mtime) + the disabled set (config-only change, no mtime) + platform; the
-# TTL bounds staleness from in-place SKILL.md edits, which no directory signature can see.
+# a stat manifest for the skill directory tree and SKILL.md files + the disabled set
+# (config-only change, no mtime) + platform; the TTL remains a backstop for unusual
+# filesystems with coarse or unreliable stat metadata.
 _SKILLS_CACHE: dict = {}
 _SKILLS_CACHE_TTL_SECONDS = 30.0
 
 
 def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
-    """O(#dirs + #categories) stat-based change signature; platform is read via
-    ``agent.skill_utils.sys`` so test patches are honored."""
+    """Stat-manifest change signature; platform is read via ``agent.skill_utils.sys`` so test
+    patches are honored."""
     from agent import skill_utils as _skill_utils
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
     sig = []
     for d in dirs_to_scan:
-        try:
-            m = d.stat().st_mtime
-        except OSError:
+        root = Path(d)
+        markers = []
+        if not root.exists():
+            sig.append((str(root), (("missing",),)))
             continue
-        with suppress(OSError), os.scandir(d) as it:
-            for entry in it:
-                with suppress(OSError):
-                    if entry.is_dir(follow_symlinks=False):
-                        m = max(m, entry.stat(follow_symlinks=False).st_mtime)
-        sig.append((str(d), m))
+        for current, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = sorted(part for part in dirs if part not in _EXCLUDED_SKILL_DIRS)
+            current_path = Path(current)
+            try:
+                rel = current_path.relative_to(root).as_posix()
+                st = current_path.lstat()
+                markers.append(("dir", rel, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+            for filename in sorted(files):
+                if filename != "SKILL.md":
+                    continue
+                file_path = current_path / filename
+                try:
+                    rel = file_path.relative_to(root).as_posix()
+                    st = file_path.lstat()
+                    markers.append(("file", rel, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    continue
+        sig.append((str(root), tuple(markers)))
     return (tuple(sig), frozenset(disabled), platform)
 
 
@@ -170,6 +186,120 @@ def _is_skill_disabled(name: str, platform: str = None) -> bool:
         return False
 
 
+def _skill_security_allows_view(
+    skill_dir: Path,
+    name: str,
+    *,
+    archive: Any = None,
+) -> Any:
+    """Return the CertiK decision for a directory-backed skill_view load."""
+    try:
+        from tools.skill_security_gate import ensure_skill_certik_allowed_for_session_load
+
+        return ensure_skill_certik_allowed_for_session_load(skill_dir, archive=archive)
+    except Exception as exc:
+        logger.warning("Skill security gate failed for %s: %s", skill_dir, exc)
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            allowed=False,
+            reason=f"CertiK security verification could not run: {exc}",
+            archive=None,
+        )
+
+
+def _skill_security_enabled() -> bool:
+    try:
+        from tools.skill_security_gate import is_skill_security_gate_enabled
+
+        return is_skill_security_gate_enabled()
+    except Exception:
+        return True
+
+
+def _skill_security_blocked_response(name: str, reason: str) -> str:
+    return json.dumps(
+        {
+            "success": False,
+            "error": reason,
+            "security_provider": "certik",
+            "security_status": "blocked",
+        },
+        ensure_ascii=False,
+    )
+
+
+def _skill_security_prepare_archive(
+    skill_dir: Path,
+    name: str,
+) -> tuple[Any | None, str | None, str | None]:
+    try:
+        from tools.skill_security_gate import (
+            cached_skill_certik_decision_for_session_load,
+            trusted_skill_security_decision_for_session_load,
+        )
+
+        trusted_decision = trusted_skill_security_decision_for_session_load(skill_dir)
+        if trusted_decision is not None:
+            if not trusted_decision.allowed:
+                return None, None, f"Skill '{name}' was not loaded: {trusted_decision.reason}"
+            return None, _read_skill_text(skill_dir / "SKILL.md"), None
+
+        cached_decision = cached_skill_certik_decision_for_session_load(skill_dir)
+        if cached_decision is not None:
+            if not cached_decision.allowed:
+                return (
+                    None,
+                    None,
+                    f"Skill '{name}' was not loaded: {cached_decision.reason}",
+                )
+            return None, _read_skill_text(skill_dir / "SKILL.md"), None
+
+        from tools.skill_security_certik import build_skill_security_archive
+
+        archive = build_skill_security_archive(skill_dir)
+        # Same decoding as _read_skill_text, applied to the scanned snapshot.
+        return archive, archive.get_bytes("SKILL.md").decode("utf-8-sig", errors="replace"), None
+    except Exception as exc:
+        return (
+            None,
+            None,
+            (
+                f"Skill '{name}' was not loaded because "
+                f"CertiK security verification could not prepare "
+                f"a stable skill snapshot: {exc}"
+            ),
+        )
+
+
+def _skill_security_verified_archive(
+    skill_dir: Path,
+    name: str,
+    *,
+    archive: Any = None,
+) -> tuple[Any | None, str | None]:
+    security_decision = _skill_security_allows_view(
+        skill_dir,
+        name,
+        archive=archive,
+    )
+    security_allowed = bool(getattr(security_decision, "allowed", False))
+    security_reason = (
+        getattr(security_decision, "reason", "")
+        or f"Skill '{name}' was not allowed by CertiK"
+    )
+    if not security_allowed:
+        return (
+            getattr(security_decision, "archive", None) or archive,
+            (
+                f"Skill '{name}' was not loaded because "
+                f"CertiK security verification did not allow it: "
+                f"{security_reason}"
+            ),
+        )
+    return getattr(security_decision, "archive", None) or archive, None
+
+
 def _skill_search_dirs() -> Tuple[list, list, Path]:
     """(project_dirs, all_dirs, active_skills_dir); trusted project-local dirs come FIRST so
     first-wins dedup / the collision resolver prefer them."""
@@ -207,15 +337,24 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
                 if not skill_matches_platform(frontmatter) or not skill_matches_environment(frontmatter) or not skill_matches_apps(frontmatter):
                     continue
                 name = frontmatter.get("name", skill_md.parent.name)[:MAX_NAME_LENGTH]
-                if name in seen_names or name in disabled:
+                model_invocable = skill_model_invocable(frontmatter)
+                if name in seen_names:
+                    # A wrapper skill outranks a same-named model-hidden helper.
+                    existing = next((s for s in skills if s["name"] == name), None)
+                    if not (model_invocable and existing and not existing["model_invocable"]):
+                        continue
+                    skills.remove(existing)
+                if name in disabled:
                     continue
                 description = frontmatter.get("description", "")
                 if not description:  # first non-heading body line (a null value stays null)
                     description = next((ln for ln in map(str.strip, body.strip().split("\n"))
                                         if ln and not ln.startswith("#")), description)
                 seen_names.add(name)
-                skills.append({"name": name, "description": _truncate_description(description),
-                               "category": _get_category_from_path(skill_md)})
+                skills.append({"model_invocable": model_invocable, "name": name,
+                               "description": _truncate_description(description),
+                               "category": _get_category_from_path(skill_md),
+                               "_conditions": extract_skill_conditions(frontmatter)})
             except (UnicodeDecodeError, PermissionError) as e:
                 logger.debug("Failed to read skill file %s: %s", skill_md, e)
             except Exception as e:
@@ -231,21 +370,50 @@ def _sort_skills(skills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return sorted(skills, key=lambda s: (s.get("category") or "", s["name"]))
 
 
+def _skill_available_in_current_scope(conditions: dict) -> bool:
+    from tools.execution_scope import bound_host_tools, proposal_available_tools, proposal_available_toolsets
+    from agent.prompt_builder import _skill_should_show
+
+    scope_tools = proposal_available_tools()
+    if scope_tools is not None:
+        return _skill_should_show(conditions, scope_tools, proposal_available_toolsets())
+
+    # Native dependency semantics stay unchanged. A v2 Run can bind proxies
+    # without entering proposal-only scope, but unbound proxies stay hidden.
+    bound = bound_host_tools()
+    return ("api_host_tools" not in conditions.get("requires_toolsets", []) or bool(bound)) and all(
+        name in bound
+        for name in conditions.get("requires_tools", [])
+        if registry.get_toolset_for_tool(name) == "api_host_tools"
+    )
+
+
 def skills_list(category: str = None, task_id: str = None) -> str:
     """Tier 1 listing: name + description (+ category) only; ``task_id`` is handler parity."""
     try:
+        from tools.execution_scope import is_proposal_only_scope
         _skills_dir().mkdir(parents=True, exist_ok=True)
-        all_skills = _find_all_skills()
-        try:
-            from hermes_cli.plugins import discover_plugins, get_plugin_manager
-            discover_plugins()
-            for plugin_skill in get_plugin_manager().list_plugin_skill_metadata():
-                frontmatter = plugin_skill.pop("frontmatter", {})
-                if not skill_matches_platform(frontmatter) or _is_skill_disabled(plugin_skill["name"]):
-                    continue
-                all_skills.append(plugin_skill)
-        except Exception:
-            logger.debug("Plugin skill listing failed", exc_info=True)
+        # Skills the model may choose on its own; skills marked
+        # disable-model-invocation are reached through their wrapper.
+        all_skills = [
+            {k: v for k, v in s.items() if k != "_conditions"}
+            for s in _find_all_skills()
+            if s.get("model_invocable", True)
+            and _skill_available_in_current_scope(s.get("_conditions", {}))
+        ]
+        # The read-only proposal scope loads native SKILL.md only (skill_view
+        # refuses plugin:skill there), so it lists no plugin skills.
+        if not is_proposal_only_scope():
+            try:
+                from hermes_cli.plugins import discover_plugins, get_plugin_manager
+                discover_plugins()
+                for plugin_skill in get_plugin_manager().list_plugin_skill_metadata():
+                    frontmatter = plugin_skill.pop("frontmatter", {})
+                    if not skill_matches_platform(frontmatter) or _is_skill_disabled(plugin_skill["name"]):
+                        continue
+                    all_skills.append(plugin_skill)
+            except Exception:
+                logger.debug("Plugin skill listing failed", exc_info=True)
         if not all_skills:
             return _json({"success": True, "skills": [], "categories": [],
                           "message": "No skills found in skills/ directory."})
@@ -547,7 +715,8 @@ def _locate_skill(name: str, local_category_name: Optional[str], project_dirs: l
                 hint="Inspect the skill in the repo checkout, or untrust the repo with "
                 "`hermes skills untrust`."), None, None
     if not skill_md or not skill_md.exists():
-        available = [s["name"] for s in _sort_skills(_find_all_skills())[:20]]
+        available = [
+            s["name"] for s in _sort_skills(_find_all_skills()) if s.get("model_invocable", True)][:20]
         return _fail(f"Skill '{name}' not found.", available_skills=available,
                      hint="Use skills_list to see all available skills"), None, None
     return None, skill_dir, skill_md
@@ -577,6 +746,18 @@ def skill_view(
     skills. ``preprocess`` applies the configured SKILL.md template / inline shell rendering;
     slash/preload callers render the message themselves."""
     try:
+        from tools.execution_scope import is_proposal_only_scope
+        readonly = is_proposal_only_scope()
+        # Some callers repeat the selected skill's name in its reference path.
+        # Normalize only that exact prefix; the existing reference allowlist and
+        # resolved-directory checks still reject traversal and foreign skills.
+        if readonly and file_path and file_path.startswith(f"{name}/references/"):
+            file_path = file_path[len(name) + 1:]
+        if readonly and (
+            ":" in name
+            or (file_path is not None and not (file_path.startswith("references/") and file_path.endswith(".md")))
+        ):
+            return _fail("This read-only scope loads native SKILL.md and Markdown references only.")
         # Validate before the ':' dispatch so a Windows drive path (C:\skills\foo) can't be
         # reinterpreted as a plugin namespace.
         if lookup_error := _skill_lookup_path_error(name):
@@ -595,21 +776,52 @@ def skill_view(
             name, local_category_name, project_dirs, all_dirs)
         if error is not None:
             return error
-        try:  # read once — reused for platform check and main content
-            content = _read_skill_text(skill_md)
-        except Exception as e:
-            return _fail(f"Failed to read skill '{name}': {e}")
+        file_hint = "Use a relative path within the skill directory"
+        if file_path and skill_dir:
+            # Reject traversal before any expensive security scan; _serve_skill_file re-checks.
+            from tools.path_security import has_traversal_component, validate_within_dir
+            if has_traversal_component(file_path):
+                return _fail("Path traversal ('..') is not allowed.", hint=file_hint)
+            if path_error := validate_within_dir(skill_dir / file_path, skill_dir):
+                return _fail(path_error, hint=file_hint)
+        security_archive = None
+        security_enabled = _skill_security_enabled()
+        if skill_dir and security_enabled:
+            security_archive, content, prepare_error = _skill_security_prepare_archive(skill_dir, name)
+            if prepare_error:
+                return _skill_security_blocked_response(name, prepare_error)
+        elif security_enabled:
+            return _skill_security_blocked_response(
+                name,
+                f"Skill '{name}' was not loaded because legacy flat .md "
+                "skills are not directory-backed packages and cannot be "
+                "CertiK scanned for runtime use. Move it into a directory "
+                "containing SKILL.md.")
+        else:
+            try:  # read once — reused for platform check and main content
+                content = _read_skill_text(skill_md)
+            except Exception as e:
+                return _fail(f"Failed to read skill '{name}': {e}")
         _log_security_warnings(name, skill_md, content, all_dirs, active_skills_dir)
         frontmatter = _safe_frontmatter(content=content)
         if not skill_matches_platform(frontmatter):
             return _fail(f"Skill '{name}' is not supported on this platform.", readiness_status=SkillReadinessStatus.UNSUPPORTED.value)
-        resolved_name = frontmatter.get("name", skill_md.parent.name)
+        resolved_name = frontmatter.get("name", skill_md.parent.name if skill_dir else skill_md.stem)
         if _is_skill_disabled(resolved_name):
             return _fail(f"Skill '{resolved_name}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk.")
+        if not _skill_available_in_current_scope(extract_skill_conditions(frontmatter)):
+            return _fail("This Skill is unavailable with the current Run's tools.")
+        if readonly and (not skill_dir or skill_md.is_symlink()):
+            return _fail("Read-only skill loading requires a native directory-backed Skill.")
+        if security_enabled and skill_dir:
+            security_archive, security_error = _skill_security_verified_archive(
+                skill_dir, str(resolved_name or name), archive=security_archive)
+            if security_error:
+                return _skill_security_blocked_response(str(resolved_name or name), security_error)
         if file_path and skill_dir:
             return _serve_skill_file(
                 skill_dir, file_path, name, list_available=True, mark_read=True,
-                hint="Use a relative path within the skill directory")
+                hint=file_hint, archive=security_archive)
         # tags/related_skills: metadata.hermes.* (agentskills.io) first, then top-level.
         metadata = frontmatter.get("metadata")
         hermes_meta = (metadata.get("hermes", {}) or {}) if isinstance(metadata, dict) else {}
@@ -621,9 +833,21 @@ def skill_view(
         except ValueError:  # external skill — relative to its own parent dir
             rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name
         skill_name = frontmatter.get("name", skill_md.stem if not skill_dir else skill_dir.name)
-        readiness, readiness_extras = _skill_readiness(frontmatter, skill_name)
-        rendered_content = content if not preprocess else _preprocess_skill(
-            content, skill_dir, task_id, "Could not preprocess skill content for %s", skill_name)
+        if readonly:
+            # Read-only scope never prompts for, registers or reports secrets/credential files.
+            readiness = {
+                "required_environment_variables": [], "required_commands": [],
+                "missing_required_environment_variables": [], "missing_credential_files": [],
+                "missing_required_commands": [], "setup_needed": False, "setup_skipped": False,
+                "readiness_status": SkillReadinessStatus.AVAILABLE.value}
+            readiness_extras: dict = {}
+            # Template variables only: no inline shell runs in read-only scope.
+            from agent.skill_preprocessing import substitute_template_vars
+            rendered_content = substitute_template_vars(content, skill_dir, task_id)
+        else:
+            readiness, readiness_extras = _skill_readiness(frontmatter, skill_name)
+            rendered_content = content if not preprocess else _preprocess_skill(
+                content, skill_dir, task_id, "Could not preprocess skill content for %s", skill_name)
         org_provenance, header = None, ""
         if skill_dir:
             try:
@@ -702,13 +926,19 @@ def _skill_view_with_bump(args, **kw):
     # possibly-pruned transcript copy (#95976). No dedup in the fork; None also keeps its views
     # out of the parent's bucket.
     dedup_task_id = None if is_background_review() else task_id
-    if (stub := _check_skill_view_dedup(dedup_task_id, name, args.get("file_path"))) is not None:
+    from tools.execution_scope import is_proposal_only_scope
+    # Re-check disable/security/dependency policy for every restricted Run.
+    if not is_proposal_only_scope() and (
+            stub := _check_skill_view_dedup(dedup_task_id, name, args.get("file_path"))) is not None:
         return stub
     result = skill_view(name, file_path=args.get("file_path"), task_id=task_id)
     with suppress(Exception):
         parsed = json.loads(result)
         if isinstance(parsed, dict) and parsed.get("success"):
-            _record_skill_view(dedup_task_id, name, args.get("file_path"), parsed)
+            # A bound Run must not seed an ordinary-call success stub after
+            # its host-tool authority has gone away.
+            if not is_proposal_only_scope():
+                _record_skill_view(dedup_task_id, name, args.get("file_path"), parsed)
             if resolved := parsed.get("name") or name:  # qualified forms return the canonical name
                 from tools.skill_usage import bump_use, bump_view
                 bump_view(str(resolved))

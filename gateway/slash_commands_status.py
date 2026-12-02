@@ -4,7 +4,6 @@ Bound onto ``GatewayRunner`` through ``GatewaySlashCommandsMixin``."""
 from __future__ import annotations
 
 import logging
-import asyncio
 import hashlib
 import os
 import re
@@ -14,6 +13,7 @@ from typing import Any
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
 from agent.i18n import t
 from gateway.config import Platform
+from gateway.platform_activity import platform_to_thread
 from gateway.platforms.event import MessageEvent
 from gateway.session_transcript import TranscriptReadError
 from hermes_cli.status_report import build_status_fields
@@ -383,7 +383,7 @@ class GatewayStatusCommandsMixin:
             # Per-category estimated breakdown (+ optional expanded listings). Same chars/4 engine
             # the desktop popover and /usage use; plain text (monospace isn't guaranteed on
             # messaging platforms). Fail-open: rendering errors never break /context.
-            breakdown = await asyncio.to_thread(self._context_breakdown_block, agent, source, expanded) if agent else []
+            breakdown = await platform_to_thread(self._context_breakdown_block, agent, source, expanded) if agent else []
             return "\n".join(lines + ([""] + breakdown if breakdown else []))
         # Last resort: rough estimate from transcript
         try:
@@ -416,7 +416,7 @@ class GatewayStatusCommandsMixin:
         if not context_length and model_name:
             from agent.model_metadata import get_model_context_length
             context_length = _int_value(
-                await _quiet(lambda: asyncio.to_thread(get_model_context_length, model_name))
+                await _quiet(lambda: platform_to_thread(get_model_context_length, model_name))
             )
         return used, context_length, model_name
 
@@ -430,7 +430,7 @@ class GatewayStatusCommandsMixin:
                 with _profile_runtime_scope(self._resolve_profile_home_for_source(source)):
                     return _resolve_gateway_model_context(model_name or None, route)
             return _resolve_gateway_model_context(model_name or None, route)
-        return await _quiet(lambda: asyncio.to_thread(_resolve))
+        return await _quiet(lambda: platform_to_thread(_resolve))
 
     async def _handle_agents_command(self, event: MessageEvent) -> str:
         """Handle /agents command - list active agents and running tasks."""
@@ -491,7 +491,7 @@ class GatewayStatusCommandsMixin:
         """Handle /topup -- show the Nous balance and hand off to the portal. Does NOT charge, confirm,
         or track payment (that happens in the browser; the next /topup shows the new balance)."""
         from agent.account_usage import build_credits_view
-        view = await _quiet(lambda: asyncio.to_thread(build_credits_view, markdown=True))
+        view = await _quiet(lambda: platform_to_thread(build_credits_view, markdown=True))
         if view is None or not view.logged_in:
             return t("gateway.credits.not_logged_in")
         # Drop the helper's 📈 header; we print our own.
@@ -585,12 +585,12 @@ class GatewayStatusCommandsMixin:
             # Fresh or evicted session with no persisted route (e.g. /usage right after login):
             # fall back to the configured provider, as /status does, so account limits such as
             # Codex subscription windows still render from on-disk credentials (#15167).
-            provider = await _quiet(lambda: asyncio.to_thread(_configured_provider)) or None
+            provider = await _quiet(lambda: platform_to_thread(_configured_provider)) or None
         if wants_reset:
             if str(provider or "").strip().lower() != "openai-codex":
                 return t("gateway.usage.reset_wrong_provider")
             from agent.account_usage import redeem_codex_reset_credit
-            result = await asyncio.to_thread(
+            result = await platform_to_thread(
                 redeem_codex_reset_credit, base_url=base_url, api_key=api_key, force="--force" in args[1:],
             )
             return result.message
@@ -598,7 +598,7 @@ class GatewayStatusCommandsMixin:
         # Account usage off the event loop so slow provider APIs don't block the gateway;
         # failures are non-fatal (account_lines stays []).
         account_snapshot = provider and await _quiet(
-            lambda: asyncio.to_thread(fetch_account_usage, provider, base_url=base_url, api_key=api_key)
+            lambda: platform_to_thread(fetch_account_usage, provider, base_url=base_url, api_key=api_key)
         )
         account_lines = (
             render_account_usage_lines(account_snapshot, markdown=True) if account_snapshot else []
@@ -608,7 +608,7 @@ class GatewayStatusCommandsMixin:
         # logged in" — NOT the inference provider — so a Nous user inferring elsewhere still sees
         # a balance. Fail-open: never break /usage.
         from agent.account_usage import nous_credits_lines
-        credits_lines = await _quiet(lambda: asyncio.to_thread(nous_credits_lines, markdown=True), [])
+        credits_lines = await _quiet(lambda: platform_to_thread(nous_credits_lines, markdown=True), [])
 
         def _with_account_blocks(lines: list[str]) -> str:
             # Each block is preceded by a blank divider only when something precedes it.
@@ -622,7 +622,7 @@ class GatewayStatusCommandsMixin:
             lines = _usage_agent_stats_lines(agent)
             # Per-category breakdown (chars/4 estimate, same engine as the desktop popover): prompt
             # / tools / skills / memory off the live agent, conversation from the transcript.
-            breakdown_lines = await asyncio.to_thread(self._context_breakdown_lines, agent, source)
+            breakdown_lines = await platform_to_thread(self._context_breakdown_lines, agent, source)
             if breakdown_lines:
                 lines += [""] + breakdown_lines
             return _with_account_blocks(lines)

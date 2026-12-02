@@ -13,7 +13,7 @@ from types import MappingProxyType
 
 PROPOSAL_ONLY_TOOL_NAMES = frozenset({
     "web_search", "web_extract", "x_search",
-    "memory", "session_search", "todo", "skills_list", "skill_view", "send_message", "clarify",
+    "memory", "session_search", "todo_list", "skills_list", "skill_view", "send_message", "clarify",
 })
 _policy = ContextVar("host_tool_execution_policy", default=None)
 PUBLIC_ROOM_POLICY = "squad-public-market-v1"

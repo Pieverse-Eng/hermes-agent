@@ -777,21 +777,38 @@ def _with_stderr(stdout_text: str, stderr_text: str) -> str:
     return stdout_text + "\n--- stderr ---\n" + stderr_text
 
 
+def _scrub_cell_spill(path: str, output_redactor) -> bool:
+    """Rewrite the runner-written stdout spill through the cell's scoped output filter; False
+    (the path is then not surfaced) when it cannot be rewritten."""
+    try:
+        spill = Path(path)
+        spill.write_text(output_redactor.redact_text(spill.read_text(encoding="utf-8", errors="replace")),
+                         encoding="utf-8")
+        return True
+    except OSError:
+        logger.debug("Could not filter execute_code cell spill %s", path, exc_info=True)
+        return False
+
+
 def _cell_result(kernel: SessionKernel, key: Tuple, status: str, payload: Dict[str, Any], *,
                  timeout: int, sandbox_tools: frozenset, reused: bool,
-                 state_reset: bool, exec_start: float) -> Dict[str, Any]:
-    """Assemble the tool result for one settled cell (disposing the kernel where the contract says so)."""
+                 state_reset: bool, exec_start: float, output_redactor=None) -> Dict[str, Any]:
+    """Assemble the tool result for one settled cell (disposing the kernel where the contract says so).
+    ``output_redactor`` (agent.output_redaction, captured on the calling thread) filters the cell's
+    explicit scoped secret values before byte budgets, spill exposure and JSON serialization."""
     from tools.code_execution_tool import _sandbox_failure_hint, _truncate_stdout_text
     from agent.redact import redact_sensitive_text
     from tools.ansi_strip import strip_ansi
+    def scoped(text: str) -> str:
+        return output_redactor.redact_text(text) if output_redactor is not None else text
     def clean(text: str) -> str:
-        return redact_sensitive_text(strip_ansi(text), code_file=True)
+        return redact_sensitive_text(strip_ansi(scoped(text)), code_file=True)
     if status in ("timeout", "interrupted"):
         # No safe way to interrupt one cell in place: kill the kernel, report the loss, respawn next call.
         _REGISTRY.discard(key, kernel)
     duration = round(time.monotonic() - exec_start, 2)
     kernel.execution_count = int(payload.get("execution_count", kernel.execution_count + 1))
-    stderr_raw = kernel.stderr.drain()
+    stderr_raw = scoped(kernel.stderr.drain())
     stdout_text, stdout_metadata = _truncate_stdout_text(clean(str(payload.get("stdout", "")) + kernel.raw.drain()))
     cell_stderr = clean(str(payload.get("stderr", "")) + stderr_raw)
     cell_status = payload.get("status", "")
@@ -804,6 +821,8 @@ def _cell_result(kernel: SessionKernel, key: Tuple, status: str, payload: Dict[s
     result.update(stdout_metadata)
     # Cell-side spill (runner clipped before replying): same read_file recipe as the host-side spill.
     cell_spill = str(payload.get("stdout_spill_path", "") or "")
+    if cell_spill and output_redactor is not None and not _scrub_cell_spill(cell_spill, output_redactor):
+        cell_spill = ""
     if cell_spill and payload.get("stdout_clipped"):
         result["stdout_spill_path"] = cell_spill
         result["warning"] = (
@@ -874,6 +893,9 @@ def _run_cell(kernel: SessionKernel, key: Tuple, code: str, *, task_id: str, chi
     # Captured on the calling thread BEFORE the cell runs (the snapshot a per-call RPC thread
     # would get) and installed on the kernel so RPC dispatches under THIS cell's identity.
     authority = CellAuthority(task_id)
+    # Scoped output secrets are ContextVar state: capture them here, on the calling thread.
+    from agent.output_redaction import capture_output_redactor
+    output_redactor = capture_output_redactor()
     with kernel.lock:
         try:
             if kernel.proc is None:
@@ -890,7 +912,7 @@ def _run_cell(kernel: SessionKernel, key: Tuple, code: str, *, task_id: str, chi
             result = _cell_result(
                 kernel, key, status, payload,
                 timeout=timeout, sandbox_tools=sandbox_tools, reused=reused,
-                state_reset=state_reset, exec_start=exec_start,
+                state_reset=state_reset, exec_start=exec_start, output_redactor=output_redactor,
             )
             return json.dumps(result, ensure_ascii=False)
         except Exception as exc:  # pragma: no cover - defensive parity with per-call

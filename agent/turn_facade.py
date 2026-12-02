@@ -28,8 +28,13 @@ class TurnFacadeMixin:
         persist_user_platform_id: Optional[str]=None, moa_config: Optional[dict[str, Any]]=None,
         turn_author: Optional[Dict[str, Any]] = None,
         relay_metadata: Optional[Dict[str, Any]] = None,
+        reload_session_history: bool = False,
+        inference_only_user_prefix: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Forwarder — see ``agent.conversation_loop.run_conversation``."""
+        """Forwarder — see ``agent.conversation_loop.run_conversation``.
+
+        ``reload_session_history``: a native session continuation reloads the durable transcript after
+        lease admission even without a wait (see ``admit_durable_turn_lease``)."""
         # A review shares this session_id for cache parity: fence review startup or interrupt
         # an admitted request and await its exit before opening live-turn instrumentation.
         # Foreground priority is retained if the review does not acknowledge within the bounded deadline
@@ -74,13 +79,17 @@ class TurnFacadeMixin:
         token = affinity_token = acct_token = None
         task_started = task_finished = False
         relay_outcome = "failed"
+        # Sticky for this turn: a transcript write or compression commit that the durable turn fence
+        # rejected must not end as a successful response (set by session_persistence / compression).
+        self._session_turn_lease_lost = False
+        self._session_turn_lease_interrupt_message = None
 
         try:
             # First statement of the try so the finally's note_turn_finished balances every exit.
             _review_queue.note_turn_started()
             admission = admit_durable_turn_lease(
                 self, session_id=session_id, relay_turn_id=relay_turn_id, task_context=task_context,
-                conversation_history=conversation_history,
+                conversation_history=conversation_history, reload_session_history=reload_session_history,
             )
             if admission.early_result is not None:
                 carry_unadmitted_user_message(
@@ -151,6 +160,10 @@ class TurnFacadeMixin:
                         persist_user_display_metadata=persist_user_display_metadata,
                         persist_user_platform_id=persist_user_platform_id, moa_config=moa_config,
                         turn_author=turn_author,
+                        # Only a memory room passes this line. Every other
+                        # turn calls the loop as before.
+                        **({"inference_only_user_prefix": inference_only_user_prefix}
+                           if inference_only_user_prefix is not None else {}),
                     )
                 finally:
                     # Post-loop relay/task finalization must not receive a late refresh interrupt;
@@ -158,6 +171,18 @@ class TurnFacadeMixin:
                     if lease is not None:
                         lease.stop_refresher()
             terminal = result if isinstance(result, dict) else {}
+            if getattr(self, "_session_turn_lease_lost", False):
+                terminal.update(
+                    completed=False,
+                    failed=True,
+                    error=f"session_turn_lease_lost:{self.session_id}",
+                    final_response=(
+                        "This turn lost ownership of the session and could not "
+                        "save its complete transcript. Please check the session "
+                        "before continuing."
+                    ),
+                )
+                result = terminal
             relay_outcome = (
                 "cancelled" if terminal.get("interrupted") is True
                 else "failed" if terminal.get("failed") is True

@@ -22,6 +22,7 @@ from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
+from gateway.platform_activity import platform_run_in_executor, platform_to_thread
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
 from gateway.platforms.event import MessageEvent
 from gateway.response_filters import display_kind_for_event, is_machinery_display_kind
@@ -406,7 +407,7 @@ class GatewayTurnMixin:
         # cross-topic Reply doesn't fragment the conversation.
         event_metadata = getattr(event, "metadata", None) or {}
         expected_session_key = str(event_metadata.get("gateway_session_key") or "").strip()
-        recovered = (await asyncio.to_thread(self._recover_telegram_topic_thread_id, source)
+        recovered = (await platform_to_thread(self._recover_telegram_topic_thread_id, source)
                      if not expected_session_key else None)
         if recovered is not None:
             logger.info(
@@ -449,7 +450,7 @@ class GatewayTurnMixin:
                 return
             session_entry = resolved_entry
         self._cache_session_source(session_key, source)
-        if await asyncio.to_thread(self._is_telegram_topic_lane, source):
+        if await platform_to_thread(self._is_telegram_topic_lane, source):
             session_entry = await self._hmwa_heal_telegram_topic_binding(source, session_entry, session_key)
         from gateway.run_heartbeat_acceptance import resolve_heartbeat_owner
         if not await resolve_heartbeat_owner(self, event, session_entry):
@@ -470,7 +471,7 @@ class GatewayTurnMixin:
             logger.debug("Failed to read Telegram topic binding", exc_info=True)
         if not binding:
             try:
-                await asyncio.to_thread(self._record_telegram_topic_binding, source, session_entry)
+                await platform_to_thread(self._record_telegram_topic_binding, source, session_entry)
             except Exception:
                 logger.debug("Failed to record Telegram topic binding", exc_info=True)
             return session_entry
@@ -500,7 +501,7 @@ class GatewayTurnMixin:
                 session_entry = switched
         if bound_session_id and bound_session_id != stored_session_id:
             # The stored binding pointed at a parent: rewrite it to the canonical descendant.
-            await asyncio.to_thread(
+            await platform_to_thread(
                 self._sync_telegram_topic_binding, source, session_entry, reason="compression-tip-walk",
             )
         return session_entry
@@ -564,7 +565,7 @@ class GatewayTurnMixin:
                     f"Use /resume to browse and restore a previous session.\n"
                 )
                 with suppress(Exception):
-                    session_info = await asyncio.to_thread(self._reset_notice_session_info, source)
+                    session_info = await platform_to_thread(self._reset_notice_session_info, source)
                     if session_info:
                         notice = f"{notice}\n\n{session_info}"
                 await adapter.send(source.chat_id, notice, metadata=self._thread_metadata_for_source(source))
@@ -914,7 +915,7 @@ class GatewayTurnMixin:
         from gateway.run import _hygiene_cooldown_for_failure, _record_hygiene_cooldown
         if hs.failure_cooldown_seconds < 0:
             return
-        _hyg_cooldown = await asyncio.to_thread(
+        _hyg_cooldown = await platform_to_thread(
             _hygiene_cooldown_for_failure, self, session_key, hs.failure_cooldown_seconds,
         )
         _record_hygiene_cooldown(self, session_id, _hyg_cooldown, reason)
@@ -1135,7 +1136,7 @@ class GatewayTurnMixin:
                 # The held turn lease follows the rotation (alias keys still serialize on this turn).
                 self._rebind_turn_lease(_quick_key, run_generation, _hyg_new_sid)
                 await self.async_session_store._save()
-                await asyncio.to_thread(
+                await platform_to_thread(
                     self._sync_telegram_topic_binding, source, session_entry, reason="hygiene-compression",
                 )
 
@@ -1191,7 +1192,7 @@ class GatewayTurnMixin:
             msg_count=plan.msg_count, new_count=_new_count, approx_tokens=plan.approx_tokens,
             new_tokens=_new_tokens,
         ):
-            await asyncio.to_thread(_reset_hygiene_failure_streak, self, session_key)
+            await platform_to_thread(_reset_hygiene_failure_streak, self, session_key)
         if _hyg_aborted:
             await self._hmwa_hygiene_record_failure_cooldown(
                 hs, session_key, session_entry.session_id,
@@ -1302,12 +1303,12 @@ class GatewayTurnMixin:
             _hyg_agent._end_session_on_close = False
             _hyg_agent._print_fn = lambda *a, **kw: None
 
-            loop = asyncio.get_running_loop()
             _hyg_commit_fence = CompressionCommitFence(total_ceiling_seconds=hs.total_ceiling_seconds)
             # Default executor (NOT self._get_executor): a hung summary must never occupy an
             # agent-work slot. MUST run in the caller's contextvars (multiplex secret scope).
             attempt.commit_fence = _hyg_commit_fence
-            attempt.future = loop.run_in_executor(
+            # platform_run_in_executor: a hosted turn retains residency until this worker exits.
+            attempt.future = platform_run_in_executor(
                 None,
                 # But it MUST run inside the caller's contextvars: under multiplex_profiles the profile
                 # secret scope / HERMES_HOME override live in ContextVars, and a bare run_in_executor worker
@@ -1411,7 +1412,7 @@ class GatewayTurnMixin:
         """First-ever-message onboarding note + one-time 'no home channel' prompt (both only when
         the session has no history). Delivered on the user message (sidecar), NOT the ephemeral
         system prompt: present-on-turn-1/absent-on-turn-2 was a guaranteed prompt diff + rebuild."""
-        from gateway.run import _hermes_home, _home_target_env_var, _load_gateway_config
+        from gateway.run import _hermes_home, _home_target_env_var, _is_hosted_platform_runtime, _load_gateway_config
         if history:
             return
         if not await self.async_session_store.has_any_sessions():
@@ -1438,7 +1439,12 @@ class GatewayTurnMixin:
                 turn_sidecar_notes.append(_intro_note)
 
         # One-time prompt if no home channel is set (webhooks deliver to configured targets instead).
-        if not source.platform or source.platform in (Platform.LOCAL, Platform.WEBHOOK):
+        # Pieverse-hosted tenants manage delivery targets on the platform, so they never get it.
+        if (
+            not source.platform
+            or source.platform in (Platform.LOCAL, Platform.WEBHOOK)
+            or _is_hosted_platform_runtime()
+        ):
             return
         platform_name = source.platform.value
         env_key = _home_target_env_var(platform_name)
@@ -1583,7 +1589,7 @@ class GatewayTurnMixin:
                 await self.async_session_store._record_gateway_session_peer(
                     session_entry.session_id, session_key, source,
                 )
-                await asyncio.to_thread(
+                await platform_to_thread(
                     self._sync_telegram_topic_binding, source, session_entry, reason="agent-result-compression",
                 )
             else:
@@ -1795,7 +1801,7 @@ class GatewayTurnMixin:
                 # oversized transcript, and re-triggers compression exhaustion forever (#35809 — regression
                 # of the #9893/#10063 auto-reset).
                 session_entry = new_entry
-                await asyncio.to_thread(
+                await platform_to_thread(
                     self._sync_telegram_topic_binding, source, session_entry, reason="compression-exhausted-reset",
                 )
             response = (response or "") + (
@@ -2328,7 +2334,7 @@ class GatewayTurnMixin:
     def _reset_notice_session_info(self, source: SessionSource) -> str:
         """Session-info block for the auto-reset notice, resolved inside the profile serving ``source``.
 
-        Call via ``asyncio.to_thread``: resolution can block (credential refresh, context-length
+        Call via ``platform_to_thread``: resolution can block (credential refresh, context-length
         probes), and the scope is entered here so contextvars behave in the worker thread."""
         with self._profile_scope_for_source(source):
             return self._format_session_info()
@@ -2368,11 +2374,35 @@ class GatewayTurnMixin:
         event_message_id: Optional[str] = None, media_urls: Optional[List[str]] = None,
         media_types: Optional[List[str]] = None,
     ) -> None:
-        """Profile-scoping wrapper around the background agent task (mirrors ``_run_agent``)."""
-        with self._profile_scope_for_source(source):
-            return await self._run_background_task_inner(
-                prompt, source, task_id, event_message_id, media_urls, media_types,
-            )
+        """Activity- and profile-scoping wrapper around the background agent task (mirrors
+        ``_run_agent``). A fire-and-forget background agent owns its own hosted activity admission
+        for its complete execution and delivery lifetime."""
+        from gateway.platform_activity import (
+            PlatformActivityError, begin_platform_activity, platform_activity_scope,
+        )
+        try:
+            lease = await begin_platform_activity()
+        except PlatformActivityError as exc:
+            logger.warning("Refusing background task: platform activity unavailable: %s", exc)
+            adapter = self._delivery_adapter_for(source)
+            if adapter:
+                await adapter.send(
+                    source.chat_id,
+                    f"❌ Background task {task_id} could not start while the runtime is draining.",
+                    metadata=self._thread_metadata_for_source(source, event_message_id),
+                )
+            return
+        try:
+            with platform_activity_scope(lease):
+                with self._profile_scope_for_source(source):
+                    return await self._run_background_task_inner(
+                        prompt, source, task_id, event_message_id, media_urls, media_types,
+                    )
+        finally:
+            try:
+                await lease.finish()
+            except PlatformActivityError as exc:
+                logger.warning("Failed to finish background-task activity lease: %s", exc)
 
     def _resolve_enabled_toolsets_for_source(
         self, user_config: dict, source: "SessionSource", platform_key: str,
@@ -3781,6 +3811,7 @@ class GatewayTurnMixin:
         """Run the queued / interrupting follow-up as the next turn (recursive ``_run_agent``)."""
         from gateway.platforms.base import merge_pending_message_event
         from gateway.run import _preserve_queued_followup_history_offset
+        from gateway.run_turn_runner import TurnRunner
         source, session_id, session_key, run_generation = (
             turn_ctx.source, turn_ctx.session_id, turn_ctx.session_key, turn_ctx.run_generation,
         )
@@ -3900,6 +3931,8 @@ class GatewayTurnMixin:
                 persist_user_message=next_persist_message,
                 persist_user_display_kind=next_display_kind,
                 persist_user_display_metadata=diagnostic_metadata(pending_event) or None,
+                # Interrupted recursion keeps the latched adaptive decision; a queued turn is new work.
+                _adaptive_snapshot=TurnRunner._adaptive_snapshot_for_followup(result, turn_ctx),
             )
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
@@ -4225,6 +4258,7 @@ class GatewayTurnMixin:
         persist_user_display_kind: Optional[str] = None, message_type: Optional[str] = None,
         persist_user_display_metadata: Optional[dict] = None,
         scheduled_heartbeat: bool = False,
+        _adaptive_snapshot: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -4251,11 +4285,19 @@ class GatewayTurnMixin:
                 _native_slack_task_cards=False,
                 needs_progress_queue=False,
             )
+        # Non-consuming inbound modality projection for adaptive native routing (read before
+        # run_sync consumes the buffered native image paths).
+        _native_modalities = ["text"]
+        _native_state = self._peek_session_state(session_key)
+        _native_persistent = getattr(_native_state, "persistent", None)
+        if getattr(_native_persistent, "native_image_paths", None):
+            _native_modalities.append("image")
         turn_ctx, turn_runner, _cleanup_adapter = self._run_agent_build_turn_context(
             disp, AIAgent, message=message, source=source, session_key=session_key,
             run_generation=run_generation, context_prompt=context_prompt, history=history,
             session_id=session_id, _interrupt_depth=_interrupt_depth,
             event_message_id=event_message_id, inbound_message_id=inbound_message_id,
+            native_modalities=tuple(_native_modalities), adaptive_snapshot=_adaptive_snapshot,
             channel_prompt=channel_prompt, moa_config=moa_config,
             persist_user_message=persist_user_message,
             persist_user_timestamp=persist_user_timestamp,

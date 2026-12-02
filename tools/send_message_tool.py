@@ -212,6 +212,11 @@ def _handle_send(args):
     # (``agent/turn_finalizer.py::finalize_turn``, ``gateway/run.py``).
     from agent.message_sanitization import _sanitize_surrogates
     message = _sanitize_surrogates(message)
+    if target == "current":
+        from gateway.interactive_messages import send_current_message
+        return json.dumps(send_current_message(message, args.get("reply_markup"), args.get("metadata")), ensure_ascii=False)
+    if args.get("reply_markup") is not None:
+        return tool_error("Inline keyboard delivery is supported only for the current API conversation")
     platform_name, chat_id, thread_id, resolution_error = _resolve_tool_target(target)
     if resolution_error:
         return tool_error(resolution_error)

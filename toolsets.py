@@ -74,7 +74,12 @@ _CODING_TOOLS = _core_without("image_generate", "text_to_speech", "cronjob_manag
 CLIENT_SURFACE_TOOLSETS = frozenset({"project", "desktop_ui"})
 
 # Core toolset definitions: individual tools or references to other toolsets.
+from tools.execution_scope import PROPOSAL_ONLY_TOOL_NAMES
 TOOLSETS = {
+    "api_proposal_only": _ts(
+        "Research, memory and host-reviewed proposal cards; no arbitrary execution",
+        sorted(PROPOSAL_ONLY_TOOL_NAMES),
+    ),
     # Basic toolsets - individual tool categories
     "web": _ts("Web research and content extraction tools", ["web_search", "web_extract"]),
     "search": _ts("Web search only (no content extraction/scraping)", ["web_search"]),
@@ -155,6 +160,10 @@ TOOLSETS = {
         "requests through the approval card",
         ["manage_catalog"],
         role="setup",
+    ),
+    "api_interactions": _ts(
+        "Current native API Run messages and clarification; no cross-platform sends",
+        ["send_message", "clarify"],
     ),
     "clarify": _ts("Ask the user clarifying questions (multiple-choice or open-ended)", ["clarify"]),
     "code_execution": _ts("Run Python scripts that call tools programmatically (reduces LLM round trips)", ["execute_code"]),

@@ -145,7 +145,8 @@ def install_from_quarantine(
     scan_provenance: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Move a scanned skill from quarantine into the skills directory."""
-    from tools.skills_hub import HubLockFile, _quarantine_dir, _skills_dir, append_audit_log
+    from tools.skills_hub import (
+        HubLockFile, _forget_certik_skill_security_decision, _quarantine_dir, _skills_dir, append_audit_log)
     safe_skill_name = _validate_skill_name(skill_name)
     safe_category = _validate_install_parent_path(category) if category else ""
     quarantine_resolved = quarantine_path.resolve()
@@ -156,6 +157,7 @@ def install_from_quarantine(
     # Same validator the uninstaller uses, so a lock entry can never point at a
     # symlink-redirected target.
     install_dir = _resolve_lock_install_path(install_rel_path, safe_skill_name)
+    _forget_certik_skill_security_decision(install_dir)
     _check_install_target(install_dir)
     if install_dir.exists():
         shutil.rmtree(install_dir)
@@ -204,7 +206,7 @@ def install_from_quarantine(
 
 def uninstall_skill(skill_name: str) -> Tuple[bool, str]:
     """Remove a hub-installed skill. Refuses to remove builtins."""
-    from tools.skills_hub import HubLockFile, append_audit_log
+    from tools.skills_hub import HubLockFile, _forget_certik_skill_security_decision, append_audit_log
     lock = HubLockFile()
     entry = lock.get_installed(skill_name)
     if not entry:
@@ -215,6 +217,7 @@ def uninstall_skill(skill_name: str) -> Tuple[bool, str]:
         install_path = _resolve_lock_install_path(entry.get("install_path", ""), skill_name)
     except ValueError as exc:
         return False, f"Refusing to uninstall '{skill_name}': {exc}"
+    _forget_certik_skill_security_decision(install_path)
     if install_path.exists():
         shutil.rmtree(install_path)
     lock.record_uninstall(skill_name)

@@ -9,7 +9,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from aiohttp import web
 
-from tests.gateway.test_api_server_runs import _make_adapter, _create_runs_app
+from tests.gateway.test_api_server_runs import _claim_run, _make_adapter, _create_runs_app
 from tools.send_message_tool import send_message_tool
 
 def _interactive_app(adapter):
@@ -193,7 +193,7 @@ async def test_clarify_answer_is_bound_to_original_run_and_stale_answer_is_rejec
     first_id, second_id = "run_first", "run_second"
     for run_id in [first_id, second_id]:
         adapter._run_statuses[run_id] = {"status": "running"}
-        adapter._run_owners[run_id] = adapter._run_idempotency_scope(None)
+        _claim_run(adapter, run_id)
     first = register("question-a", first_id, "Which market?", ["BTC", "ETH"])
     second = register("question-b", second_id, "Which market?", ["BTC", "ETH"])
     app = web.Application()
@@ -313,7 +313,9 @@ async def test_stop_releases_an_actual_pending_clarification():
             pass
         def run_conversation(self, **kwargs):
             self.clarify_callback("Type an answer")
-            return {"final_response": "unexpected"}
+            # A stopped agent reports its interruption (upstream: a completion that still
+            # arrives after a provisional Stop is kept as completed).
+            return {"final_response": "", "interrupted": True}
     with patch.object(adapter, "_create_agent", return_value=WaitingAgent()), patch.object(clarify_gateway, "register", side_effect=record), patch.object(clarify_gateway, "get_clarify_timeout", return_value=0):
         async with TestClient(TestServer(_interactive_app(adapter))) as client:
             response = await client.post('/v1/runs', json={"input": "Question"})

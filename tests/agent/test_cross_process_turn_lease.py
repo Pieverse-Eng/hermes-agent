@@ -8,6 +8,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from agent import relay_runtime
 from hermes_state import SessionDB
 from run_agent import AIAgent
@@ -708,3 +710,204 @@ def test_flush_messages_to_session_db_fences_stale_holder_on_live_db(tmp_path):
     second.release_session_turn_lease("shared", next_holder)
     first.close()
     second.close()
+
+
+def test_native_continuation_reloads_after_admission_without_wait(monkeypatch):
+    """reload_session_history: a native continuation reloads the durable tip after
+    admission even when the lease was free (the previous owner may have appended
+    between the caller's history load and this admission)."""
+    db = _DB()
+
+    def locked_get_session(_session_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    db.get_session = locked_get_session
+    agent = _agent_with_db(db)
+
+    observed = {}
+
+    def fake_run(_agent, _message, _system, history, *_args, **_kwargs):
+        observed["history"] = history
+        observed["session_id"] = _agent.session_id
+        return {"final_response": "ok", "messages": history, "failed": False}
+
+    monkeypatch.setattr("agent.conversation_loop.run_conversation", fake_run)
+    result = AIAgent.run_conversation(
+        agent,
+        "new message",
+        reload_session_history=True,
+        conversation_history=[{"role": "user", "content": "stale"}],
+    )
+
+    assert result["final_response"] == "ok"
+    assert observed == {
+        "history": [{"role": "user", "content": "durable latest"}],
+        "session_id": "compressed-tip",
+    }
+    assert [event[0] for event in db.events] == [
+        "acquire",
+        "resolve",
+        "reload",
+        "release",
+    ]
+
+
+def _live_agent(db, session_id="chat"):
+    agent = _agent_with_db(db, session_id=session_id, platform="api_server")
+    agent._session_db_created = db.get_session(session_id) is not None
+    agent._session_init_model_config = {}
+    agent._cached_system_prompt = None
+    agent._session_persist_lock = None
+    # Flush cursor state AIAgent.__init__ seeds (same set as the fenced-flush test above).
+    agent._last_flushed_db_idx = 0
+    agent._flushed_db_message_ids = set()
+    agent._flushed_db_message_session_id = None
+    agent._db_flush_scan_prefix = None
+    agent._pending_cli_user_message = None
+    agent.session_prompt_tokens = agent.session_completion_tokens = agent.session_total_tokens = 0
+    return agent
+
+
+def test_first_native_turn_serializes_before_session_creation(tmp_path, monkeypatch):
+    """Two callers choosing one absent ID must serialize load/run/flush."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    first = SessionDB(tmp_path / "state.db")
+    second = SessionDB(tmp_path / "state.db")
+    first_agent = _live_agent(first)
+    second_agent = _live_agent(second)
+    first_entered = threading.Event()
+    second_waiting_or_entered = threading.Event()
+    first_finished = threading.Event()
+    observed = {}
+    seed = [{"role": "user", "content": "initial context"}]
+    second_agent.status_callback = lambda *_: second_waiting_or_entered.set()
+
+    def conversation_loop(agent, message, system, history, *args, **kwargs):
+        if message == "first":
+            observed["first_holder"] = getattr(agent, "_active_session_turn_lease_holder", None)
+            observed["seed"] = history
+            first_entered.set()
+            assert second_waiting_or_entered.wait(5)
+        else:
+            observed["serialized"] = first_finished.is_set()
+            observed["second_history"] = [m["content"] for m in (history or [])]
+            second_waiting_or_entered.set()
+        messages = list(history or []) + [
+            {"role": "user", "content": message},
+            {"role": "assistant", "content": message + " answer"},
+        ]
+        agent._persist_session(messages, history)
+        if message == "first":
+            first_finished.set()
+        return {"completed": True, "final_response": message + " answer"}
+
+    monkeypatch.setattr("agent.conversation_loop.run_conversation", conversation_loop)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(first_agent.run_conversation, "first", conversation_history=seed, reload_session_history=True)
+            assert first_entered.wait(5)
+            two = pool.submit(second_agent.run_conversation, "second", reload_session_history=True)
+            assert one.result(timeout=10)["completed"] is True
+            assert two.result(timeout=10)["completed"] is True
+        assert observed["first_holder"]
+        assert observed["seed"] is seed
+        assert observed["serialized"] is True
+        assert observed["second_history"] == ["first", "first answer"]
+        assert [m["content"] for m in first.get_messages("chat")] == [
+            "first", "first answer", "second", "second answer",
+        ]
+    finally:
+        first.close()
+        second.close()
+
+
+def test_non_lease_persistence_failure_preserves_existing_error(tmp_path, monkeypatch):
+    """The lease fence must not replace unrelated storage failure reporting."""
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("chat", "api_server")
+    agent = _live_agent(db)
+
+    def disk_full(*args, **kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    def conversation_loop(agent, message, system, history, *args, **kwargs):
+        agent._persist_session([{"role": "user", "content": message}], history)
+        return {"completed": False, "failed": True, "error": "storage unavailable"}
+
+    monkeypatch.setattr(db, "append_messages_batch", disk_full)
+    monkeypatch.setattr("agent.conversation_loop.run_conversation", conversation_loop)
+    try:
+        result = agent.run_conversation("hello", reload_session_history=True)
+        assert agent._last_persistence_error_cause == "disk"
+        assert result == {"completed": False, "failed": True, "error": "storage unavailable"}
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+@pytest.mark.parametrize("takeover", [True, False])
+def test_compression_commit_respects_turn_ownership(
+    tmp_path, monkeypatch, in_place, takeover
+):
+    """A resumed compressor cannot replace a successor's live context."""
+    from agent.conversation_compression import compress_context
+    from hermes_state_errors import SessionTurnLeaseLostError
+    from tests.agent.test_compression_worker_isolation import _build_agent_with_db
+
+    db = SessionDB(tmp_path / "state.db")
+    successor = SessionDB(tmp_path / "state.db")
+    db.create_session("chat", "api_server")
+    original = [{"role": "user", "content": "old question"},
+                {"role": "assistant", "content": "old answer"}]
+    db.append_messages_batch("chat", original)
+    agent = _build_agent_with_db(db, "chat")
+    agent.platform = "api_server"
+    agent.compression_in_place = in_place
+    agent._cached_system_prompt = "sys"
+    compacted = [{"role": "user", "content": "[CONTEXT COMPACTION] old context"},
+                 {"role": "assistant", "content": "old tail"}]
+
+    def summary_after_pause(messages, **kwargs):
+        if takeover:
+            # Expiry simulates a process pause without relying on wall-clock sleeps.
+            successor._execute_write(lambda conn: conn.execute(
+                "UPDATE session_turn_leases SET expires_at=0"))
+            assert successor.try_acquire_session_turn_lease("chat", "next-owner")
+            if in_place:
+                successor._execute_write(lambda conn: conn.execute(
+                    "UPDATE compression_locks SET expires_at=0"))
+                successor.append_message("chat", "user", "new owner message",
+                                         turn_lease_holder="next-owner")
+            # Rotation keeps the independent compression lease valid: owning
+            # that lease alone must not permit publication after a turn takeover.
+        return compacted
+
+    agent.context_compressor.compress.side_effect = summary_after_pause
+
+    def loop(agent, message, system, history, *args, **kwargs):
+        if message != "followup":
+            compress_context(agent, history, "sys", approx_tokens=100000, force=True)
+        return {"completed": True, "final_response": "done"}
+
+    monkeypatch.setattr("agent.conversation_loop.run_conversation", loop)
+    try:
+        if takeover:
+            with pytest.raises(SessionTurnLeaseLostError):
+                agent.run_conversation("continue", reload_session_history=True)
+            assert db.get_session("chat")["ended_at"] is None
+            assert db.find_live_compression_child("chat") is None
+            expected = ["old question", "old answer"]
+            if in_place:
+                expected.append("new owner message")
+            assert [m["content"] for m in db.get_messages("chat")] == expected
+            successor.release_session_turn_lease("chat", "next-owner")
+            # An internal stop must not poison the next use of a cached agent.
+            assert agent.run_conversation("followup", reload_session_history=True)["completed"]
+        else:
+            assert agent.run_conversation("continue", reload_session_history=True)["completed"]
+            live_id = db.resolve_resume_session_id("chat")
+            assert [m["content"] for m in db.get_messages(live_id)] == [m["content"] for m in compacted]
+    finally:
+        db.close()
+        successor.close()

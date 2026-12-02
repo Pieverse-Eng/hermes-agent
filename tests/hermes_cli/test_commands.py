@@ -1075,12 +1075,15 @@ class TestPluginCommandEnumeration:
 
         telegram_names = {name for name, _desc in telegram_bot_commands()}
         slack_mapping = slack_subcommand_map()
+        from hermes_cli.commands_platforms import _collect_gateway_skill_entries
+
         with patch("agent.skill_commands.get_skill_commands", return_value={}):
-            discord_entries, _hidden = discord_skill_commands(
+            discord_entries, _hidden = _collect_gateway_skill_entries(
+                platform="discord",
                 max_slots=10,
                 reserved_names=set(),
             )
 
         assert "metricas" in telegram_names
         assert "metricas" not in slack_mapping
-        assert all(name != "metricas" for name, _desc, _key in discord_entries)
+        assert all(entry[0] != "metricas" for entry in discord_entries)

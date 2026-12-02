@@ -1114,6 +1114,17 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
         agent.tools = [t for t in agent.tools if t["function"]["name"] not in drops]
 
     agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools} if agent.tools else set()
+    if agent.tools:
+        from tools.tool_search import load_config as load_tool_search_config
+        if load_tool_search_config().defer_core_tools:
+            # Skills and dispatch need the whole authorized catalog, including
+            # tools whose full schemas are disclosed through the existing bridge.
+            # The one-shot and side-agent drops above still apply.
+            _catalog = prune_oneshot_tools(model_tools.get_tool_definitions(
+                enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+                quiet_mode=True, skip_tool_search_assembly=True) or [])
+            agent.valid_tool_names.update(
+                name for name in (tool["function"]["name"] for tool in _catalog) if name not in drops)
     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
     # expose kanban_show interactively, and children/cron runs inherit the env var, without
     # owning a task.
@@ -1304,7 +1315,7 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
         "memory" in (agent.enabled_toolsets or [])
         and "memory" not in (agent.disabled_toolsets or [])
     )
-    if not skip_memory or _memory_toolset_requested:
+    if not agent.public_room_policy and (not skip_memory or _memory_toolset_requested):
         # Memory is optional — don't break agent init
         with suppress(Exception):
             from tools.memory_tool import (
@@ -1331,7 +1342,7 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
         # already-initialized manager: providers keep their prefetch/retain state across turns instead
         # of being re-initialized (#120116). No initialize_all — the providers are already bound.
         agent._memory_manager = memory_manager
-    elif not skip_memory:
+    elif not agent.public_room_policy and not skip_memory:
         try:
             _mem_provider_name = mem_config.get("provider", "") if mem_config else ""
             if not is_core_memory_provider(_mem_provider_name):
@@ -1951,7 +1962,8 @@ def _compressor_max_tokens(agent):
 
 
 def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_context_length, session_db):
-    _selected_engine = _select_context_engine(_agent_cfg)
+    # A room reply always uses the built-in compressor, never a plugin engine.
+    _selected_engine = None if agent.public_room_policy else _select_context_engine(_agent_cfg)
     if _selected_engine is not None:
         agent.context_compressor = _selected_engine
         # External engines own compaction policy — the host threshold (and its Codex
@@ -2398,6 +2410,41 @@ def init_agent(
     agent._print_fn = None
     agent.background_review_callback = None  # Optional sync callback for gateway delivery
     agent.memory_notifications = "on"  # Memory update notifications: "off", "on", "verbose"
+    from tools.execution_scope import (
+        is_public_room_scope, public_room_history, public_room_memory, public_room_policy,
+    )
+    agent.public_room_policy = is_public_room_scope()
+    # The Agent keeps its policy id, so its own tool boundary restores the same
+    # allowlist when ambient context is lost. `public_room_policy` stays a bool.
+    agent.public_room_policy_id = public_room_policy()
+    # The room memory that the request handler bound to this Run, or None. The
+    # Agent keeps it for the same reason, and never gets another one.
+    agent.public_room_memory = public_room_memory()
+    # The room history grant of its Run, or None: kept for the same reason.
+    agent.public_room_history = public_room_history()
+    agent.public_room_budget = None
+    if agent.public_room_policy:
+        from tools.execution_scope import (
+            PUBLIC_ROOM_MAX_ITERATIONS, PUBLIC_ROOM_POLICIES, PUBLIC_ROOM_TOOL_TOOLSETS,
+            PublicRoomBudget,
+        )
+        # A fallback may select a subprocess provider outside this policy.
+        fallback_model = None
+        if api_mode is not None:
+            from gateway.public_room import require_room_runtime
+            require_room_runtime(api_mode, provider=provider, base_url=base_url)
+        # The passthrough params are already on the Agent: override both.
+        agent.skip_context_files = True
+        skip_memory = True
+        agent.load_soul_identity = False
+        enabled_toolsets = agent.enabled_toolsets = sorted({
+            PUBLIC_ROOM_TOOL_TOOLSETS[name]
+            for name in PUBLIC_ROOM_POLICIES[agent.public_room_policy_id]})
+        # Tool output is untrusted and can ask for more calls: one reply has a
+        # fixed budget of tool calls and of model requests.
+        agent.public_room_budget = PublicRoomBudget()
+        agent.max_iterations = min(agent.max_iterations, PUBLIC_ROOM_MAX_ITERATIONS)
+        agent.iteration_budget = IterationBudget(agent.max_iterations)
     # Skips the end-of-turn review fork (~30K tokens/event); one switch for both review paths.
     agent.skip_background_review = bool(skip_background_review)
     agent.log_prefix = f"{log_prefix} " if log_prefix else ""
@@ -2422,6 +2469,9 @@ def init_agent(
     agent.acp_command = acp_command or command
     agent.acp_args = list(acp_args or args or [])
     _resolve_api_mode(agent, api_mode, provider_name, base_url)
+    if agent.public_room_policy:
+        from gateway.public_room import require_room_runtime
+        require_room_runtime(agent.api_mode, provider=agent.provider, base_url=agent.base_url)
     _finalize_routing(agent, api_mode, credential_pool)
 
     # Platform callbacks are stored under their parameter names verbatim.
@@ -2430,6 +2480,8 @@ def init_agent(
     agent.suppress_status_output = False
 
     _set_defaults(agent, _CONTROL_STATE)
+    # A room Agent keeps the tool snapshot of its policy: no between-turns MCP refresh.
+    agent._skip_mcp_refresh = agent.public_room_policy
 
     # reasoning_content echo opt-in; switch_model / fallback / restore keep it in sync.
     agent._reasoning_echo_flag = agent._read_reasoning_echo_from_config()

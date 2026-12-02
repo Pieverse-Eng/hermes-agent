@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import re
 import time
@@ -17,6 +18,7 @@ from agent.i18n import t
 from gateway.config import Platform
 from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.event import MessageEvent
+from gateway.platform_activity import platform_to_thread
 from gateway.session import SessionSource
 from utils import is_truthy_value
 
@@ -59,6 +61,71 @@ class GatewayTopicThreadsMixin:
     @staticmethod
     def _is_telegram_dm(source: SessionSource) -> bool:
         return source.platform == Platform.TELEGRAM and source.chat_type == "dm"
+
+    def _telegram_dm_threadless_prewarm_prompt_for_source(
+        self,
+        source: SessionSource,
+        template_signature: str,
+    ) -> Optional[tuple[str, str]]:
+        """Reuse only the warmed prompt from a threadless Telegram DM template.
+
+        The Pieverse platform prewarm caches the threadless DM agent with a 5th metadata element
+        (``platform_prewarm_template``); a DM topic session seeds its fresh agent's system prompt
+        from it without sharing the session or transcript."""
+        platform = getattr(source, "platform", None)
+        platform_value = getattr(platform, "value", platform)
+        if platform_value != Platform.TELEGRAM.value:
+            return None
+        if getattr(source, "chat_type", None) != "dm":
+            return None
+        if not getattr(source, "thread_id", None) or not getattr(source, "chat_id", None):
+            return None
+
+        try:
+            threadless_source = dataclasses.replace(
+                source,
+                thread_id=None,
+                chat_topic=None,
+                parent_chat_id=None,
+            )
+            template_key = self._session_key_for_source(threadless_source)
+        except Exception:
+            logger.debug(
+                "Failed to derive threadless Telegram DM prewarm source",
+                exc_info=True,
+            )
+            return None
+
+        cache = getattr(self, "_agent_cache", None)
+        cache_lock = getattr(self, "_agent_cache_lock", None)
+        if cache is None or cache_lock is None:
+            return None
+
+        with cache_lock:
+            cached = cache.get(template_key)
+            if not isinstance(cached, tuple) or len(cached) < 5:
+                return None
+            metadata = cached[4] if isinstance(cached[4], dict) else {}
+            if metadata.get("platform_prewarm_template") is not True:
+                return None
+            if metadata.get("template_kind") != "telegram_dm_threadless":
+                return None
+            if metadata.get("prompt_template_signature") != template_signature:
+                return None
+            if (cached[2] if len(cached) > 2 else None) != 0:
+                return None
+
+            template_agent = cached[0]
+            system_prompt = getattr(template_agent, "_cached_system_prompt", None)
+            if not isinstance(system_prompt, str) or not system_prompt:
+                return None
+            if hasattr(cache, "move_to_end"):
+                try:
+                    cache.move_to_end(template_key)
+                except KeyError:
+                    pass
+
+        return system_prompt, template_key
 
     def _telegram_topic_mode_enabled(self, source: SessionSource) -> bool:
         """Return whether Telegram DM topic mode is active for this chat."""
@@ -379,7 +446,7 @@ class GatewayTopicThreadsMixin:
         """Best-effort semantic rename of a newly auto-created Discord thread. ``relay_info`` is the
         connector's (thread_id, initial_name) feedback, supplied on the title turn where the source
         is the parent-channel event without auto-thread markers (see _relay_auto_thread_info)."""
-        if relay_info is None and not await asyncio.to_thread(self._is_discord_auto_thread_lane, source):
+        if relay_info is None and not await platform_to_thread(self._is_discord_auto_thread_lane, source):
             # Relay title turn with no feedback captured at schedule time: the title comes off the
             # user's opening message, so it beats the delivery that produces the connector's
             # send-result feedback by the whole length of the turn. None here = a true miss.
@@ -491,7 +558,7 @@ class GatewayTopicThreadsMixin:
 
     async def _rename_telegram_topic_for_session_title(self, source: SessionSource, session_id: str, title: str) -> None:
         """Best-effort rename of a Telegram DM topic when Hermes auto-titles a session."""
-        if not await asyncio.to_thread(self._is_telegram_topic_lane, source) or not source.chat_id or not source.thread_id:
+        if not await platform_to_thread(self._is_telegram_topic_lane, source) or not source.chat_id or not source.thread_id:
             return
         # Operator kill-switch, e.g. user-managed topics (ad-hoc Threaded Mode) that auto-rename
         # would keep overwriting.

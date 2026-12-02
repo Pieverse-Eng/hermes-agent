@@ -12,6 +12,7 @@ import queue
 import sys
 import threading
 from collections import OrderedDict
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -25,7 +26,7 @@ from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS, ORG_ACTIVE_MARKER, ORG_MIRROR_DIR_NAME, ORG_PROVENANCE_FILE, SKILL_SUPPORT_DIRS,
     extract_skill_conditions, extract_skill_description, get_all_skills_dirs, get_disabled_skill_names,
     iter_skill_index_files, parse_frontmatter, read_active_org_id, skill_matches_apps, skill_matches_environment,
-    skill_matches_platform, skill_matches_platform_list,
+    skill_matches_platform, skill_matches_platform_list, skill_model_invocable,
 )
 from tools.threat_patterns import scan_for_threats as _scan_for_threats
 from utils import atomic_json_write, file_signature
@@ -1119,7 +1120,10 @@ _SKILLS_PROMPT_CACHE_MAX = 32
 _SKILLS_PROMPT_CACHE: OrderedDict[tuple, str] = OrderedDict()
 _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
 # v2 added org provenance fields (org_id/org_author); older snapshots are rebuilt.
-_SKILLS_SNAPSHOT_VERSION = 3
+# v5 adds the skill_rel_dir/environments metadata the Pieverse security filter
+# needs and model_invocable, so skills marked disable-model-invocation leave
+# indexes cached before it (the Pieverse 0.20 fork wrote its own v4 layout).
+_SKILLS_SNAPSHOT_VERSION = 5
 
 
 def _skills_prompt_snapshot_path() -> Path:
@@ -1180,6 +1184,97 @@ def _load_skills_snapshot(skills_dir: Path) -> Optional[dict]:
     return None
 
 
+def _security_index_stat_marker() -> str:
+    try:
+        from tools.skill_security_gate import security_index_path
+
+        path = security_index_path()
+        if not path.exists():
+            return "missing"
+        st = path.stat()
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except Exception:
+        return "unknown"
+
+
+def _build_skills_tree_cache_digest(skills_dir: Path, external_dirs: list[Path]) -> str:
+    """Return a light manifest digest for prompt-cache invalidation.
+
+    The disk snapshot validates SKILL.md/DESCRIPTION.md metadata, but the
+    security gate fingerprints the whole skill tree. Include all skill package
+    files here so a script/reference change forces the next session-load path
+    to re-run the gate instead of serving an old in-process prompt.
+    """
+    digest = sha256()
+
+    def _add_path_marker(root: Path, path: Path, kind: bytes) -> None:
+        try:
+            rel = path.relative_to(root).as_posix()
+            st = path.lstat()
+        except OSError:
+            return
+        digest.update(kind)
+        digest.update(b"\0")
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(st.st_mode).encode("ascii"))
+        digest.update(b":")
+        digest.update(str(st.st_mtime_ns).encode("ascii"))
+        digest.update(b":")
+        digest.update(str(st.st_size).encode("ascii"))
+        if path.is_symlink():
+            try:
+                digest.update(b":")
+                digest.update(os.readlink(path).encode("utf-8", errors="surrogateescape"))
+            except OSError:
+                pass
+        digest.update(b"\0")
+
+    roots = [skills_dir, *external_dirs]
+    for root in roots:
+        root = Path(root)
+        if not root.exists():
+            digest.update(str(root).encode("utf-8"))
+            digest.update(b"\0missing\0")
+            continue
+        try:
+            root_resolved = root.resolve()
+        except OSError:
+            root_resolved = root
+        digest.update(str(root_resolved).encode("utf-8"))
+        digest.update(b"\0")
+        for current, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_SKILL_DIRS)
+            current_path = Path(current)
+            _add_path_marker(root, current_path, b"dir")
+            for name in dirs:
+                _add_path_marker(root, current_path / name, b"dirent")
+            for name in sorted(files):
+                _add_path_marker(root, current_path / name, b"file")
+    digest.update(b"security-index\0")
+    digest.update(_security_index_stat_marker().encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _skill_security_allows_prompt_include(skill_dir: Path) -> bool:
+    try:
+        from tools.skill_security_gate import ensure_skill_certik_allowed_for_session_load
+
+        return ensure_skill_certik_allowed_for_session_load(skill_dir).allowed
+    except Exception as e:
+        logger.warning("Skill security gate failed for %s: %s", skill_dir, e)
+        return False
+
+
+def _frontmatter_string_list(value: Any) -> list[str]:
+    """Normalize scalar/list frontmatter fields stored in skill snapshots."""
+    if not value:
+        return []
+    if not isinstance(value, list):
+        value = [value]
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
 def _requires_apps_list(frontmatter: dict) -> list[str]:
     raw = frontmatter.get("requires_apps")
     items = raw if isinstance(raw, list) else [raw] if raw else []
@@ -1195,13 +1290,14 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
         org_id, parts = parts[1], parts[2:]
     skill_name = skill_file.parent.name  # == parts[-2] whenever a parent component exists
     category = "general" if len(parts) < 2 else "/".join(parts[:-2]) if len(parts) > 2 else parts[0]
-    platforms = frontmatter.get("platforms") or []
-    platforms = [platforms] if isinstance(platforms, str) else platforms
     entry = {
-        "skill_name": skill_name, "category": category, "frontmatter_name": str(frontmatter.get("name", skill_name)),
-        "description": description, "platforms": [str(p).strip() for p in platforms if str(p).strip()],
+        "skill_name": skill_name, "skill_rel_dir": skill_file.parent.relative_to(skills_dir).as_posix(),
+        "category": category, "frontmatter_name": str(frontmatter.get("name", skill_name)),
+        "description": description, "platforms": _frontmatter_string_list(frontmatter.get("platforms")),
+        "environments": _frontmatter_string_list(frontmatter.get("environments")),
         "conditions": extract_skill_conditions(frontmatter),
         "requires_apps": _requires_apps_list(frontmatter),
+        "model_invocable": skill_model_invocable(frontmatter),
     }
     if org_id:
         entry["org_id"] = org_id
@@ -1318,7 +1414,13 @@ def _collect_extra_skills(
             is_compatible, frontmatter, desc = _parse_skill_file(skill_file)
             entry = _build_snapshot_entry(skill_file, root, frontmatter, desc) if is_compatible else None
             fm_name = entry["frontmatter_name"] if entry else ""
-            if not entry or fm_name in claimed or hides(fm_name, entry["skill_name"], extract_skill_conditions(frontmatter)):
+            # disable-model-invocation skills never claim a name in the model's index.
+            if not entry or not entry["model_invocable"]:
+                continue
+            if fm_name in claimed or hides(fm_name, entry["skill_name"], extract_skill_conditions(frontmatter)):
+                continue
+            # CertiK gate: a rejected skill is not offered and does not claim the name.
+            if not _skill_security_allows_prompt_include(skill_file.parent):
                 continue
             claimed.add(fm_name)
             skills_by_category.setdefault(entry["category"], []).append((fm_name, f"{desc_prefix}{entry['description']}".strip()))
@@ -1417,8 +1519,12 @@ def _build_skills_system_prompt_inner(
     _platform_hint = _current_session_platform_hint()
     disabled = get_disabled_skill_names(_platform_hint or None)
     project_dirs = project_dirs or []
+    # The security gate fingerprints whole skill trees: any package file change
+    # (or a new CertiK index) must miss the in-process cache and re-run it.
+    skills_tree_digest = _build_skills_tree_cache_digest(skills_dir, [*external_dirs, *project_dirs])
     cache_key = (
-        str(skills_dir), tuple(str(d) for d in external_dirs), tuple(str(d) for d in project_dirs),
+        str(skills_dir.resolve()), tuple(str(d) for d in external_dirs), tuple(str(d) for d in project_dirs),
+        skills_tree_digest,
         tuple(sorted(str(t) for t in (available_tools or set()))),
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
@@ -1443,8 +1549,10 @@ def _build_skills_system_prompt_inner(
     category_descriptions: dict[str, str] = {}
     # Disk snapshot (fast path) vs. full scan: both yield (entry, is_compatible) pairs so labeling runs identically.
     if snapshot is not None:
-        # Platforms and app presence are host facts that change without SKILL.md changing: re-evaluate both.
+        # Platforms, environments and app presence are host facts that change without SKILL.md
+        # changing: re-evaluate them.
         candidates = [(entry, skill_matches_platform_list(entry.get("platforms") or [])
+                       and skill_matches_environment({"environments": entry.get("environments") or []})
                        and skill_matches_apps({"requires_apps": entry.get("requires_apps") or []}))
                       for entry in snapshot.get("skills", []) if isinstance(entry, dict)]
         category_descriptions = {str(k): str(v) for k, v in (snapshot.get("category_descriptions") or {}).items()}
@@ -1455,7 +1563,11 @@ def _build_skills_system_prompt_inner(
             candidates.append((_build_snapshot_entry(skill_file, skills_dir, frontmatter, desc), is_compatible))
     visible_entries: list[dict] = [
         entry for entry, is_compatible in candidates
-        if is_compatible and not hides(_entry_name(entry), entry.get("skill_name") or "", entry.get("conditions") or {})
+        if is_compatible and entry.get("model_invocable") is not False
+        and not hides(_entry_name(entry), entry.get("skill_name") or "", entry.get("conditions") or {})
+        # CertiK gate last, so only otherwise-visible skills are scanned.
+        and entry.get("skill_rel_dir")
+        and _skill_security_allows_prompt_include(skills_dir / entry["skill_rel_dir"])
     ]
 
     # Project-local skills (highest precedence) shadow same-named profile-local skills; tagged [project].

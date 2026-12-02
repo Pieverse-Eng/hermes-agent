@@ -1,7 +1,6 @@
 """Gateway session management: message sources, the persisted routing index (SessionStore),
 explicit resets and the dynamic "Current Session Context" system prompt section."""
 
-import asyncio
 import hashlib
 import logging
 import os
@@ -764,7 +763,12 @@ class AsyncSessionStore:
             return attr
 
         async def _offloaded(*args, **kwargs) -> Any:
-            return await asyncio.to_thread(attr, *args, **kwargs)
+            # Hosted turns must retain residency through the real SQLite worker,
+            # even when cancellation abandons this coroutine's wait. The helper
+            # is inert outside an active platform activity scope.
+            from gateway.platform_activity import platform_to_thread
+
+            return await platform_to_thread(attr, *args, **kwargs)
 
         return _offloaded
 
@@ -1075,14 +1079,34 @@ class SessionStore(
             entry = self._entry_locked(session_key)
             return default if entry is None else entry.metadata.get(key, default)
 
-    def set_session_metadata(self, session_key: str, key: str, value: Any) -> bool:
+    def set_session_metadata(
+        self, session_key: str, key: str, value: Any, *, require_primary: bool = False,
+    ) -> bool:
         """Persist a small JSON-serializable metadata value. Deliberately does NOT advance
         ``updated_at``: a background write must not make an idle session look fresh.
 
         Internal bookkeeping must not advance the user-activity clock used by housekeeping
-        and restart recovery.
+        and restart recovery. With ``require_primary``, success requires the authoritative
+        SQLite commit; failure restores the prior in-memory metadata and skips the mirror.
         """
-        return self._update_entry(session_key, lambda e: e.metadata.__setitem__(key, value))
+        if not require_primary:
+            return self._update_entry(session_key, lambda e: e.metadata.__setitem__(key, value))
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None:
+                return False
+            previous_metadata = entry.metadata
+            # An older _save_entries snapshot can still hold this dict.
+            # Isolate the tentative write so rollback cannot leave the
+            # rejected value reachable through that delayed writer.
+            entry.metadata = dict(previous_metadata)
+            entry.metadata[key] = value
+            try:
+                self._save(require_primary=True)
+            except Exception:
+                entry.metadata = previous_metadata
+                return False
+            return True
 
     def set_model_override(self, session_key: str, override: Optional[Dict[str, Any]]) -> None:
         """Persist (or clear, with ``None``) the /model override; non-secret keys only."""

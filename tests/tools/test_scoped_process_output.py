@@ -93,7 +93,7 @@ def test_output_scopes_do_not_affect_an_unscoped_process():
 
 def test_foreground_overflow_spills_only_redacted_output(tmp_path):
     from agent.output_redaction import secret_output_scope
-    from tools.environments.base import _BoundedOutputCollector
+    from tools.environments.base_output import _BoundedOutputCollector
 
     spill = tmp_path / 'overflow.log'
     with secret_output_scope(['opaque-secret']):

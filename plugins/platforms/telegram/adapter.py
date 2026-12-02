@@ -657,8 +657,13 @@ class TelegramAdapter(BasePlatformAdapter):
         self._dm_topics_config: List[Dict[str, Any]] = extra.get("dm_topics", [])
         # chat_ids with DM topics configured (O(1) root-DM ignore check)
         self._dm_topic_chat_ids: Set[str] = {str(e["chat_id"]) for e in self._dm_topics_config if "chat_id" in e}
-        # getFile cap: 20MB on the public Bot API, 2GB on a local telegram-bot-api (base_url).
-        self._max_doc_bytes: int = 2 * 1024 * 1024 * 1024 if extra.get("base_url") else 20 * 1024 * 1024
+        # getFile cap: 20MB on the public Bot API. A custom base_url may be only a reverse proxy to
+        # the public Bot API, so 2GB needs an explicit local telegram-bot-api in local mode.
+        self._max_doc_bytes: int = (
+            2 * 1024 * 1024 * 1024
+            if extra.get("base_url") and extra.get("local_mode")
+            else 20 * 1024 * 1024
+        )
         self._model_picker_state: Dict[str, dict] = {}  # per-chat interactive picker state
         self._choice_picker_state: Dict[str, dict] = {}
         self._approval_state: Dict[int, str] = {}  # message_id → session_key
@@ -667,10 +672,9 @@ class TelegramAdapter(BasePlatformAdapter):
         # "important" (default): only final responses, approvals and slash confirmations notify;
         # "all": every message notifies (display.platforms.telegram.notifications).
         self._notifications_mode: str = "important"
-        # send_or_update_status(): {(chat_id, status_key) -> message_id} so repeat calls edit in place.
-        # send_or_update_status() bookkeeping: {(chat_id, status_key) -> bot message_id} Tracks status
-        # bubbles owned by this adapter so subsequent calls with the same key edit the same message instead
-        # of appending new ones (#30045).
+        # send_or_update_status(): {(chat_id, thread_id, status_key) -> message_id} so repeat calls
+        # edit in place. Tracks status bubbles owned by this adapter so subsequent calls with the
+        # same key edit the same message instead of appending new ones (#30045).
         self._status_message_ids: Dict[tuple, str] = {}
         # Last truncated mid-stream preview per (chat_id, message_id): past the 4096 cap every edit
         # truncates to the SAME text, and resending burns flood budget. Dropped on finalize.
@@ -3817,7 +3821,8 @@ class TelegramAdapter(BasePlatformAdapter):
         append a fresh bubble on every call. With this method, the first call sends and the message id is
         remembered; subsequent calls with the same (chat_id, status_key) edit that same message in place.
         """
-        key = (str(chat_id), str(status_key))
+        thread_id = self._metadata_thread_id(metadata)
+        key = (str(chat_id), str(thread_id or ""), str(status_key))
         cached_id = self._status_message_ids.get(key)
         if cached_id is not None:
             result = await self.edit_message(chat_id, cached_id, content, finalize=True, metadata=metadata)

@@ -671,6 +671,10 @@ class OpenAICompatRoutesMixin:
                 return _invalid_request("Invalid session ID")
             if len(provided_session_id) > self._MAX_SESSION_HEADER_LEN:
                 return _invalid_request("Session ID too long")
+            # A room session runs only with its room policy (POST /v1/room-runs).
+            room_refusal = await self._room_session_refusal(provided_session_id)
+            if room_refusal is not None:
+                return room_refusal
             session_id = provided_session_id
             try:
                 db = await self._ensure_session_db_async()

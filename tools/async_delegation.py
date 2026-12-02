@@ -710,6 +710,8 @@ def _dispatch_admitted(
     # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
     # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
     executor = _get_executor(max(max_async_children, live_units))
+    from gateway.platform_activity import reserve_platform_activity
+    release_platform_activity = reserve_platform_activity()
 
     def _worker() -> None:
         result: Dict[str, Any] = {}
@@ -736,8 +738,10 @@ def _dispatch_admitted(
     try:
         future = executor.submit(propagate_context_to_thread(_worker))
         future.add_done_callback(lambda _: retirement.release())
+        future.add_done_callback(lambda _future: release_platform_activity())
     except Exception as exc:  # pragma: no cover — pool submit failure is rare
         retirement.release()
+        release_platform_activity()
         with _records_lock:
             _records.pop(delegation_id, None)
         with _DB_LOCK, _transaction() as conn:

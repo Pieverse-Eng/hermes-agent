@@ -4474,10 +4474,12 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             logger.debug("Discord auto-registered %d commands from COMMAND_REGISTRY", len(already_registered))
         except Exception as e:
             logger.warning("Discord auto-register from COMMAND_REGISTRY failed: %s", e)
-        # Mirror PluginContext.register_command() commands into the native slash picker.
+        # Mirror PluginContext.register_command() commands into the native slash picker, unless
+        # the plugin scopes them to other platforms.
         try:
             from hermes_cli.commands import _iter_plugin_command_entries
-            for plugin_name, plugin_desc, plugin_args_hint in _iter_plugin_command_entries():
+            for plugin_name, plugin_desc, plugin_args_hint in _iter_plugin_command_entries(
+                    platform="discord"):
                 _auto_register(plugin_name, plugin_desc, plugin_args_hint)
         except Exception as e:
             logger.warning("Discord auto-register from plugin commands failed: %s", e)

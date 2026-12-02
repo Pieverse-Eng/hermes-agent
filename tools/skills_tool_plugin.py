@@ -5,7 +5,7 @@ file-serving helpers shared with the local-skill path. Helpers tests patch on th
 import json
 import logging
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List
 
 from tools.skills_tool_setup import SkillReadinessStatus
@@ -51,27 +51,31 @@ def _safe_frontmatter(path: Path | None = None, *, content: str | None = None) -
     return {}
 
 
-def _available_skill_files(skill_dir: Path) -> Dict[str, List[str]]:
+def _available_skill_files(skill_dir: Path, archive: Any = None) -> Dict[str, List[str]]:
     """Non-SKILL.md files grouped by support dir (+ "other" for known source extensions
-    elsewhere); empty groups dropped."""
+    elsewhere); empty groups dropped. With a CertiK ``archive``, lists the scanned snapshot."""
+    if archive is not None:
+        rels = sorted(rel for rel in archive.files if rel != "SKILL.md")
+    else:
+        rels = [str(f.relative_to(skill_dir)) for f in skill_dir.rglob("*")
+                if f.is_file() and f.name != "SKILL.md"]
     groups: Dict[str, List[str]] = {}
-    for f in skill_dir.rglob("*"):
-        if not f.is_file() or f.name == "SKILL.md":
-            continue
-        rel = str(f.relative_to(skill_dir))
+    for rel in rels:
         top = rel.split("/", 1)[0] if "/" in rel else None
-        if top in _SUPPORT_DIRS or f.suffix in _SKILL_FILE_EXTS:
+        if top in _SUPPORT_DIRS or PurePosixPath(rel).suffix in _SKILL_FILE_EXTS:
             groups.setdefault(top if top in _SUPPORT_DIRS else "other", []).append(rel)
     return {k: groups[k] for k in (*_SUPPORT_DIRS, "other") if k in groups}
 
 
 def _serve_skill_file(
     skill_root: Path, file_path: str, label: str, *, hint: str | None = None,
-    list_available: bool = False, read_error_prefix: bool = False, mark_read: bool = False) -> str:
+    list_available: bool = False, read_error_prefix: bool = False, mark_read: bool = False,
+    archive: Any = None) -> str:
     """Serve one linked file from a skill directory as a skill_view JSON result. ``hint``
     decorates traversal/containment errors; ``list_available`` adds the available-files listing
     on not-found (local); ``read_error_prefix`` wraps non-decode read errors (plugin) instead
-    of propagating to the caller's handler."""
+    of propagating to the caller's handler. With a CertiK ``archive`` the file is served from
+    the scanned snapshot, never re-read from disk."""
     from tools.path_security import has_traversal_component, validate_within_dir
     extra = {"hint": hint} if hint else {}
     if has_traversal_component(file_path):
@@ -79,18 +83,22 @@ def _serve_skill_file(
     target = skill_root / file_path
     if path_error := validate_within_dir(target, skill_root):
         return _fail(path_error, **extra)
+    snapshot = archive.get_bytes(Path(file_path).as_posix()) if archive is not None else None
     # is_file(), not exists(): a bare directory must take the not-found branch.
-    if not target.is_file():
+    if (snapshot is None) if archive is not None else not target.is_file():
         listing = {} if not list_available else {
-            "available_files": _available_skill_files(skill_root),
+            "available_files": _available_skill_files(skill_root, archive),
             "hint": "Use one of the available file paths listed above"}
         return _fail(f"File '{file_path}' not found in skill '{label}'.", **listing)
     try:
-        content = _read_skill_text(target)
+        # Same decoding as _read_skill_text, applied to the scanned snapshot.
+        content = (snapshot.decode("utf-8-sig", errors="replace") if snapshot is not None
+                   else _read_skill_text(target))
     except UnicodeDecodeError:
+        size = len(snapshot) if snapshot is not None else target.stat().st_size
         return _json({
             "success": True, "name": label, "file": file_path, "is_binary": True,
-            "content": f"[Binary file: {target.name}, size: {target.stat().st_size} bytes]"})
+            "content": f"[Binary file: {target.name}, size: {size} bytes]"})
     except Exception as exc:
         if not read_error_prefix:
             raise
@@ -129,18 +137,38 @@ def _serve_plugin_skill(
     if namespace in _get_disabled_plugins():
         return _fail(f"Plugin '{namespace}' is disabled. Re-enable with: hermes plugins enable {namespace}")
     qualified_name = f"{namespace}:{bare}"
-    try:
-        content = _read_skill_text(skill_md)
-    except Exception as e:
-        return _fail(f"Failed to read skill '{qualified_name}': {e}")
+    security_enabled = _st._skill_security_enabled()
+    if security_enabled and (skill_md.name != "SKILL.md" or not skill_md.parent.is_dir()):
+        return _st._skill_security_blocked_response(
+            qualified_name,
+            f"Skill '{qualified_name}' was not loaded because plugin skills "
+            "must be directory-backed packages with a SKILL.md file before "
+            "CertiK security verification can run.")
+    security_archive = None
+    if security_enabled:
+        security_archive, content, prepare_error = _st._skill_security_prepare_archive(
+            skill_md.parent, qualified_name)
+        if prepare_error:
+            return _st._skill_security_blocked_response(qualified_name, prepare_error)
+    else:
+        try:
+            content = _read_skill_text(skill_md)
+        except Exception as e:
+            return _fail(f"Failed to read skill '{qualified_name}': {e}")
     parsed_frontmatter = _safe_frontmatter(content=content)
     if _st._is_skill_disabled(qualified_name):
         return _fail(f"Skill '{qualified_name}' is disabled.")
     if not _st.skill_matches_platform(parsed_frontmatter):
         return _fail(f"Skill '{qualified_name}' is not supported on this platform.",
                      readiness_status=SkillReadinessStatus.UNSUPPORTED.value)
+    if security_enabled:
+        security_archive, security_error = _st._skill_security_verified_archive(
+            skill_md.parent, qualified_name, archive=security_archive)
+        if security_error:
+            return _st._skill_security_blocked_response(qualified_name, security_error)
     if file_path:
-        return _serve_skill_file(skill_md.parent, file_path, qualified_name, read_error_prefix=True)
+        return _serve_skill_file(skill_md.parent, file_path, qualified_name, read_error_prefix=True,
+                                 archive=security_archive)
     if any(p in content.lower() for p in _INJECTION_PATTERNS):
         logger.warning(
             "Plugin skill '%s:%s' contains patterns that may indicate prompt injection", namespace, bare)

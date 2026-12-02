@@ -13,7 +13,9 @@ import os
 import re
 import time
 import traceback
-from contextlib import suppress
+import weakref
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -126,7 +128,9 @@ def _cached_client(cache: Dict[str, Any], service: str, region: str):
     from hermes_constants import get_hermes_home_override, hermes_home_key
     if get_hermes_home_override() is None:
         if region not in cache:
-            cache[region] = _require_boto3().client(service, region_name=region)
+            client = _require_boto3().client(service, region_name=region)
+            # Before the cache gives the client to other threads.
+            cache[region] = _count_room_sends(client) if service == "bedrock-runtime" else client
         return cache[region]
     key = (hermes_home_key(), service, region)
     client = _bedrock_clients_by_home.get(key)
@@ -135,6 +139,9 @@ def _cached_client(cache: Dict[str, Any], service: str, region: str):
         # refusal, not a boto3 ImportError on hosts that lack the package.
         kwargs = scoped_aws_session_kwargs()
         client = _require_boto3().Session(**kwargs).client(service, region_name=region)
+        if service == "bedrock-runtime":
+            # Before the cache gives the client to other threads.
+            client = _count_room_sends(client)
         _bedrock_clients_by_home[key] = client
     return client
 
@@ -161,6 +168,76 @@ def invalidate_runtime_client(region: str) -> bool:
     if get_hermes_home_override() is not None:
         return _bedrock_clients_by_home.pop((hermes_home_key(), "bedrock-runtime", region), None) is not None
     return _bedrock_runtime_client_cache.pop(region, None) is not None
+
+
+# ---------------------------------------------------------------------------
+# Model requests of a shared room reply
+# ---------------------------------------------------------------------------
+#
+# One room reply may send a fixed number of model requests
+# (``tools/execution_scope``). boto3 retries inside one SDK call, so a room
+# reply counts each HTTP send, not each call. The runtime client is shared by
+# every conversation of the process: the counter acts only for the thread that
+# is inside ``room_request_scope``, and a private conversation never enters it.
+
+_room_send_budget: ContextVar = ContextVar("bedrock_room_send_budget", default=None)
+_ROOM_SEND_COUNTER = "hermes-public-room-model-requests"
+# The runtime clients that report each send to the counter.
+_send_counting_clients = weakref.WeakSet()
+
+
+def _count_room_send(**_kwargs):
+    """botocore ``before-send``: one model request of the room reply that sends.
+
+    It raises in place of the send over the cap. botocore does not retry that
+    error and gives it to the caller of the SDK.
+    """
+    budget = _room_send_budget.get()
+    if budget is not None:
+        budget.charge_model_request()
+
+
+def _count_room_sends(client):
+    """Register the send counter on a new runtime client and return the client.
+
+    Call it before another thread can use the client. botocore caches the
+    handler list of each event. A registration while another thread emits the
+    event can leave the cached list without the counter.
+    """
+    try:
+        from botocore.hooks import BaseEventHooks
+    except ImportError:
+        return client
+    events = getattr(getattr(client, "meta", None), "events", None)
+    if isinstance(events, BaseEventHooks):
+        events.register("before-send.bedrock-runtime", _count_room_send,
+                        unique_id=_ROOM_SEND_COUNTER)
+        _send_counting_clients.add(client)
+    return client
+
+
+@contextmanager
+def room_request_scope(agent, client):
+    """Count the HTTP sends of the SDK calls in this block against a room reply.
+
+    Outside a room this does nothing.
+    """
+    from tools.execution_scope import public_room_model_budget
+
+    budget = public_room_model_budget(agent)
+    if budget is None:
+        yield
+        return
+    if client not in _send_counting_clients:
+        # The counter does not see the sends of this client: count the call.
+        budget.charge_model_request()
+        yield
+        return
+    token = _room_send_budget.set(budget)
+    try:
+        yield
+    finally:
+        _room_send_budget.reset(token)
 
 
 
@@ -1205,7 +1282,13 @@ _WORDS_PER_TOKEN = 0.9  # conservative: ensures the padded prompt clears the tie
 def probe_bedrock_context_length(model_id: str, region: str) -> Optional[int]:
     """Discover a model's real context window by provoking a length error — the only authoritative source
     ("prompt is too long: 1300032 tokens > 1000000 maximum"); length validation runs before inference so the
-    probe costs nothing. An accepted tier is a safe lower bound; None (no creds/network/unparseable) → static table."""
+    probe costs nothing. An accepted tier is a safe lower bound; None (no creds/network/unparseable) → static table.
+
+    A shared room reply never probes: each probe tier is a request to the
+    model, with boto3 retries, outside the reply's count of model requests."""
+    from tools.execution_scope import is_public_room_scope
+    if is_public_room_scope():
+        return None
     from agent.model_metadata import parse_context_limit_from_error
     try:
         client = _get_bedrock_runtime_client(region)

@@ -560,6 +560,18 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
         return {"success": True,
                 "message": f"Skill '{name}' archived ({archive_msg}).{absorbed_note}",
                 "_archived": True}
+
+    try:
+        from tools.skill_security_gate import forget_skill_certik_decision
+
+        forget_skill_certik_decision(skill_dir)
+    except Exception:
+        logger.debug(
+            "Could not clear CertiK skill security stamp for %s",
+            skill_dir,
+            exc_info=True,
+        )
+
     shutil.rmtree(skill_dir)
     _rmdir_if_empty(skill_dir.parent, skills_root)  # empty category dir, never the root
     return {"success": True, "message": f"Skill '{name}' deleted.{absorbed_note}"}

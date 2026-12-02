@@ -1,4 +1,10 @@
-"""Native REST conversations use the official background title generator."""
+"""Native REST conversations are titled by the official generator.
+
+Upstream 0.21.5 titles every persisted agent turn itself, at turn start and under the
+request's own profile (``agent.turn_context._maybe_title_session_at_turn_start``), so the
+former Pieverse post-turn wiring in the API server (and its multiplex skip) is no longer
+ported; this module keeps the end-to-end REST contract only.
+"""
 
 import asyncio
 import threading
@@ -108,54 +114,6 @@ async def wait_for_title(chat, expected):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/v1/runs", "/api/sessions/native-chat/chat"])
-async def test_native_title_is_generated_without_delaying_reply_or_changing_history(native_chat, path):
-    result = await send(native_chat, path)
-    if path == "/v1/runs":
-        assert result["status"] == "completed"
-    assert await asyncio.to_thread(native_chat.started.wait, 2)
-    assert native_chat.db.get_session_title("native-chat") is None
-    native_chat.release.set()
-    await wait_for_title(native_chat, "Ethereum Spot Venue Comparison")
-    assert [message["role"] for message in native_chat.db.get_messages_as_conversation("native-chat")] == ["user", "assistant"]
-    assert native_chat.requests[0]["main_runtime"]["model"] == "existing-model"
-
-
-@pytest.mark.asyncio
-async def test_manual_title_wins_while_official_generator_is_pending(native_chat):
-    await send(native_chat, "/v1/runs")
-    assert await asyncio.to_thread(native_chat.started.wait, 2)
-    native_chat.db.set_session_title("native-chat", "My custom research")
-    native_chat.release.set()
-    for thread in threading.enumerate():
-        if thread.name == "auto-title":
-            await asyncio.to_thread(thread.join, 3)
-    await wait_for_title(native_chat, "My custom research")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", [{"failed": True}, {"interrupted": True}, {"partial": True}, {"completed": False}])
-async def test_incomplete_turn_does_not_generate_a_title(native_chat, outcome):
-    native_chat.outcome.update(outcome)
-    await send(native_chat, "/v1/runs")
-    assert native_chat.requests == []
-    assert native_chat.db.get_session_title("native-chat") is None
-
-
-@pytest.mark.asyncio
-async def test_title_provider_failure_does_not_fail_completed_chat(native_chat):
-    native_chat.outcome["title_error"] = True
-    native_chat.release.set()
-    result = await send(native_chat, "/v1/runs")
-    assert result["status"] == "completed"
-    assert await asyncio.to_thread(native_chat.started.wait, 2)
-    for thread in threading.enumerate():
-        if thread.name == "auto-title":
-            await asyncio.to_thread(thread.join, 3)
-    assert native_chat.db.get_session_title("native-chat") is None
-
-
-@pytest.mark.asyncio
 async def test_real_agent_persists_exchange_and_generates_title_through_rest(native_chat, monkeypatch):
     from openai.types.chat import ChatCompletion
     from run_agent import AIAgent
@@ -185,74 +143,3 @@ async def test_real_agent_persists_exchange_and_generates_title_through_rest(nat
     messages = native_chat.db.get_messages_as_conversation("native-chat")
     assert [m["role"] for m in messages if m["role"] != "system"] == ["user", "assistant"]
     assert messages[-1]["content"] == "Here is the ETH spot comparison."
-
-
-@pytest.mark.asyncio
-async def test_stop_before_completion_does_not_generate_a_title(native_chat, monkeypatch):
-    finishing, release_finish = threading.Event(), threading.Event()
-    create_agent = native_chat.adapter._create_agent
-
-    def create_delayed_agent(**kwargs):
-        agent = create_agent(**kwargs)
-        original = agent.run_conversation
-
-        def delayed_finish(*args, **kwargs):
-            result = original(*args, **kwargs)
-            finishing.set()
-            assert release_finish.wait(5)
-            return result
-
-        agent.run_conversation = delayed_finish
-        return agent
-
-    monkeypatch.setattr(native_chat.adapter, "_create_agent", create_delayed_agent)
-    response = await native_chat.client.post("/v1/runs", json={
-        "input": "Compare Ethereum spot venues", "session_id": "native-chat",
-    })
-    run_id = (await response.json())["run_id"]
-    try:
-        assert await asyncio.to_thread(finishing.wait, 2)
-        stop = await native_chat.client.post(f"/v1/runs/{run_id}/stop")
-        assert stop.status == 200
-        release_finish.set()
-        native_chat.release.set()
-        async with asyncio.timeout(3):
-            while True:
-                response = await native_chat.client.get(f"/v1/runs/{run_id}")
-                status = (await response.json())["status"]
-                if status in ("cancelled", "completed"):
-                    break
-                await asyncio.sleep(0.01)
-        assert status == "cancelled"
-        assert native_chat.requests == []
-        assert native_chat.db.get_session_title("native-chat") is None
-    finally:
-        release_finish.set()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/v1/runs", "/api/sessions/native-chat/chat"])
-@pytest.mark.parametrize("profile", ["default", "worker"])
-async def test_context_scoped_profile_does_not_use_default_title_provider(
-    native_chat, path, profile, tmp_path, monkeypatch,
-):
-    from agent import secret_scope
-    from gateway.config import GatewayConfig
-
-    worker_home = tmp_path / "profiles" / "worker"
-    worker_home.mkdir(parents=True)
-    profile_key = "a" * 32
-    (worker_home / ".env").write_text(f"API_SERVER_KEY={profile_key}\n", encoding="utf-8")
-    native_chat.adapter.gateway_runner = SimpleNamespace(config=GatewayConfig(multiplex_profiles=True))
-    monkeypatch.setattr("hermes_cli.profiles.profiles_to_serve", lambda multiplex: [
-        ("default", tmp_path), ("worker", worker_home),
-    ])
-    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda name:
-                        tmp_path if name == "default" else worker_home)
-    secret_scope.set_multiplex_active(True)
-    try:
-        await send(native_chat, f"/p/{profile}{path}", headers={"Authorization": f"Bearer {profile_key}"})
-        assert native_chat.requests == []
-        assert native_chat.db.get_session_title("native-chat") is None
-    finally:
-        secret_scope.set_multiplex_active(False)

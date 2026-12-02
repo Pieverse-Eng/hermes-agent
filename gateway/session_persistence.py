@@ -388,9 +388,9 @@ class SessionPersistenceMixin:
         """Serializable snapshot of ``_entries``. Lock held."""
         return {key: entry.to_dict() for key, entry in self._entries.items()}
 
-    def _save(self) -> None:
+    def _save(self, *, require_primary: bool = False) -> None:
         """Persist the routing index while the caller holds ``_lock``."""
-        self._persist_routing_data(*self._snapshot_routing_locked())
+        self._persist_routing_data(*self._snapshot_routing_locked(), require_primary=require_primary)
 
     def _next_routing_generation_locked(self) -> int:
         """Bump and return the shared routing counter (lock held). Full snapshots AND single-entry
@@ -433,8 +433,11 @@ class SessionPersistenceMixin:
         self._reconcile_recovered_routing_locked()
         return self._entries_as_dicts(), self._next_routing_generation_locked()
 
-    def _persist_routing_data(self, data: Dict[str, Any], generation: int) -> None:
-        """Serialize all whole-index writers through one durable write lock."""
+    def _persist_routing_data(
+        self, data: Dict[str, Any], generation: int, *, require_primary: bool = False
+    ) -> None:
+        """Serialize all whole-index writers through one durable write lock. With
+        ``require_primary`` the authoritative state.db commit must succeed (raises otherwise)."""
         with self._lazy("_save_lock", threading.Lock):
             if generation <= getattr(self, "_persisted_routing_generation", 0):
                 return
@@ -452,7 +455,11 @@ class SessionPersistenceMixin:
                     replacer({k: json.dumps(v) for k, v in data.items()}, scope=self._routing_scope())
                     db_saved = True
                 except Exception as exc:
+                    if require_primary:
+                        raise
                     logger.warning("gateway.session: state.db routing save failed: %s", exc)
+            if require_primary and not db_saved:
+                raise RuntimeError("authoritative session database is unavailable")
             if getattr(self, "_write_sessions_json", True) or not db_saved:
                 try:
                     self._save_sessions_json(data)

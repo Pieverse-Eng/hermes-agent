@@ -6,7 +6,7 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 from hermes_constants import display_hermes_home
 from agent.prompt_cache_boundary import register_stable_prefix
@@ -18,6 +18,9 @@ _skill_commands: Dict[str, Dict[str, Any]] = {}
 _skill_commands_platform: Optional[str] = None
 _skill_commands_home: Optional[str] = None
 _skill_commands_project: Optional[str] = None
+# Skill identifiers rejected by the CertiK security scan: no slash command
+# until the next ``reload_skills`` rescan.
+_skill_commands_security_blocked: set[str] = set()
 # Guards the (map, platform-tag, home-tag, project-tag) tuple so publication and the
 # freshness lookup always see a consistent snapshot. Scanning stays outside.
 _publish_lock = threading.Lock()
@@ -160,6 +163,28 @@ def _resolve_skill_commands_project() -> Optional[str]:
     from agent.skill_utils import find_project_root
     root = find_project_root()
     return str(root) if root is not None else None
+
+
+def _normalize_skill_security_identifier(value: str) -> str:
+    return str(value or "").strip().lower()
+
+
+def _skill_command_identifiers(
+    cmd: str,
+    info: Dict[str, Any],
+) -> set[str]:
+    name = str((info or {}).get("name") or "")
+    skill_dir = str((info or {}).get("skill_dir") or "")
+    dir_name = Path(skill_dir).name if skill_dir else ""
+    return {
+        item
+        for item in {
+            _normalize_skill_security_identifier(cmd.lstrip("/")),
+            _normalize_skill_security_identifier(name),
+            _normalize_skill_security_identifier(dir_name),
+        }
+        if item
+    }
 
 
 def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tuple[dict[str, Any], Path | None, str] | None:
@@ -360,6 +385,11 @@ def _scan_skill_md(skill_md: Path, disabled: set, seen_names: set, commands: Dic
     # OS gate is hard; environment gate (kanban/docker/s6) is offer-time only.
     if not skill_matches_platform(frontmatter) or not skill_matches_environment(frontmatter) or not skill_matches_apps(frontmatter):
         return
+    # Agent Skills marked user-invocable: false get no slash
+    # command; skipping before dedup lets a wrapper keep the name.
+    from agent.skill_utils import skill_user_invocable
+    if not skill_user_invocable(frontmatter):
+        return
     name = frontmatter.get('name', skill_md.parent.name)
     if name in seen_names or name in disabled:
         return
@@ -384,8 +414,14 @@ def _scan_skill_md(skill_md: Path, disabled: set, seen_names: set, commands: Dic
         logger.warning("Skill %r maps to slash command %s already claimed by %r; keeping the first and skipping this one.",
                        name, cmd_key, commands[cmd_key]["name"])
         return
-    commands[cmd_key] = {"name": name, "description": description or f"Invoke the {name} skill",
-                         "skill_md_path": str(skill_md), "skill_dir": str(skill_md.parent)}
+    command_info = {"name": name, "description": description or f"Invoke the {name} skill",
+                    "skill_md_path": str(skill_md), "skill_dir": str(skill_md.parent)}
+    if (
+        _skill_commands_security_blocked
+        and _skill_command_identifiers(cmd_key, command_info) & _skill_commands_security_blocked
+    ):
+        return
+    commands[cmd_key] = command_info
 
 
 def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
@@ -459,6 +495,63 @@ def get_skill_commands() -> Dict[str, Dict[str, Any]]:
     return commands if is_fresh else scan_skill_commands()
 
 
+def snapshot_skill_commands() -> Dict[str, Dict[str, Any]]:
+    """Return a shallow copy of the current slash-skill cache without rescanning."""
+    with _publish_lock:
+        commands = _skill_commands
+    return {cmd: dict(info or {}) for cmd, info in commands.items()}
+
+
+def unregister_skill_commands_for_security(
+    rejected_identifiers: Iterable[str],
+) -> list[dict[str, str]]:
+    """Remove security-rejected skills from the in-process slash map.
+
+    ``rejected_identifiers`` usually contains skill directory names from the
+    CertiK scan report. Match those against the command slug, frontmatter name,
+    and visible skill directory name so a rejected skill cannot remain
+    invokable just because its frontmatter name differs from the directory.
+    """
+    global _skill_commands
+    rejected = {
+        _normalize_skill_security_identifier(item)
+        for item in rejected_identifiers
+        if _normalize_skill_security_identifier(item)
+    }
+    if not rejected:
+        return []
+
+    _skill_commands_security_blocked.update(rejected)
+    removed: list[dict[str, str]] = []
+    # Publish the pruned map as one step, like ``scan_skill_commands``: readers
+    # holding the previous map never see it change under them.
+    with _publish_lock:
+        kept = dict(_skill_commands)
+        for cmd, info in list(kept.items()):
+            name = str((info or {}).get("name") or "")
+            description = str((info or {}).get("description") or "")
+            skill_dir = str((info or {}).get("skill_dir") or "")
+            dir_name = Path(skill_dir).name if skill_dir else ""
+            identifiers = _skill_command_identifiers(cmd, info or {})
+            matched = sorted(identifiers & rejected)
+            if not matched:
+                continue
+            _skill_commands_security_blocked.update(identifiers)
+            kept.pop(cmd, None)
+            removed.append(
+                {
+                    "name": name or dir_name or cmd.lstrip("/"),
+                    "description": description,
+                    "skill_dir": skill_dir,
+                    "command": cmd,
+                    "matched": matched[0],
+                }
+            )
+        if removed:
+            _skill_commands = kept
+    return removed
+
+
 def diff_command_snapshots(before: Dict[str, str], after: Dict[str, str]) -> Dict[str, Any]:
     """Diff two {name: description} snapshots into added/removed/unchanged/total.
     Removed entries carry the pre-rescan description (the file may be gone)."""
@@ -481,6 +574,8 @@ def reload_skills() -> Dict[str, Any]:
     full frontmatter field). Does NOT invalidate the skills system-prompt cache:
     skills are called by name, so ``/reload-skills`` costs no cache reset."""
     before = command_snapshot(_skill_commands)
+    # The rescan re-runs the security scan's input: forget earlier rejections.
+    _skill_commands_security_blocked.clear()
     new_commands = scan_skill_commands()
     result = diff_command_snapshots(before, command_snapshot(new_commands))
     result["commands"] = len(new_commands)

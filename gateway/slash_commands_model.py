@@ -15,6 +15,7 @@ import logging
 from typing import Any, Optional
 
 from agent.i18n import t
+from gateway.platform_activity import platform_to_thread
 from gateway.platforms.event import MessageEvent
 from hermes_cli.config import atomic_config_write
 from utils import base_url_host_matches
@@ -58,7 +59,7 @@ async def _persist_model_switch_to_config(result, config_path) -> None:
     """Write-through a resolved /model switch to the profile config at ``config_path``, off the
     event loop (the route comparison can do cold-start disk I/O)."""
     from hermes_cli.model_switch import persist_model_selection
-    await asyncio.to_thread(persist_model_selection, result, config_path)
+    await platform_to_thread(persist_model_selection, result, config_path)
 
 
 @dataclasses.dataclass
@@ -147,7 +148,7 @@ class GatewayModelCommandsMixin:
         if skew_error:
             return None, skew_error
         # Off-loop: switch_model() can hit a synchronous models.dev fetch (15s) on a cold cache.
-        result = await asyncio.to_thread(
+        result = await platform_to_thread(
             switch_model, raw_input=raw_input, current_provider=ctx.current_provider,
             current_model=ctx.current_model, current_base_url=ctx.current_base_url,
             current_api_key=ctx.current_api_key, is_global=ctx.persist_global,
@@ -159,7 +160,7 @@ class GatewayModelCommandsMixin:
         try:
             from hermes_cli.context_switch_guard import enrich_model_switch_warnings_for_gateway
             # Off-loop: merge_preflight_compression_warning() runs the sync provider probe ladder.
-            await asyncio.to_thread(
+            await platform_to_thread(
                 enrich_model_switch_warnings_for_gateway, result, self, session_key=ctx.session_key,
                 source=source, custom_providers=ctx.custom_provs,
                 load_gateway_config=_load_gateway_config,
@@ -396,7 +397,7 @@ class GatewayModelCommandsMixin:
         is session-key-normalized so the picker's thread metadata lands where the next turn reads."""
         from hermes_cli.model_switch_providers import list_picker_providers
         try:  # off-loop: listing still reads config/disk cache synchronously (#41289)
-            providers = await asyncio.to_thread(
+            providers = await platform_to_thread(
                 list_picker_providers, max_models=50, include_moa=True, **listing_kwargs
             )
         except Exception:
@@ -449,7 +450,7 @@ class GatewayModelCommandsMixin:
 
         lines = [t("gateway.model.current_label", model=ctx.current_model or "unknown", provider=get_label(ctx.current_provider)), ""]
         try:  # off-loop: listing still reads config/disk cache synchronously (#41289)
-            providers = await asyncio.to_thread(list_authenticated_providers, max_models=5, **listing_kwargs)
+            providers = await platform_to_thread(list_authenticated_providers, max_models=5, **listing_kwargs)
             lines.extend(_model_provider_listing_lines(providers))
         except Exception:
             pass
@@ -470,7 +471,7 @@ class GatewayModelCommandsMixin:
         try:
             from hermes_cli.model_selection_guards import (
                 combined_selection_warning, selection_context_for_agent)
-            warning = await asyncio.to_thread(
+            warning = await platform_to_thread(
                 combined_selection_warning, result.new_model, provider=result.target_provider,
                 base_url=result.base_url or ctx.current_base_url or "",
                 api_key=result.api_key or ctx.current_api_key or "", model_info=result.model_info,
@@ -519,7 +520,7 @@ class GatewayModelCommandsMixin:
         # Normalize like a message turn (Telegram DM topic recovery) before deriving the override
         # key, so the override lands under the key the next turn reads.
         # Check for session override. See #30479.
-        source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
+        source = await platform_to_thread(self._normalize_source_for_session_key, event.source)
         session_key = self._session_key_for_source(source)
         ctx = _ModelSwitchContext(
             # Gateway routing columns — forward ALL of them at CREATE time, same fix as the
@@ -705,7 +706,7 @@ class GatewayModelCommandsMixin:
         args, persist_global = self._parse_reasoning_command_args(raw_args)
         # Normalize (Telegram DM topic recovery) so the override key matches the next turn's.
         # See #30479.
-        _reasoning_source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
+        _reasoning_source = await platform_to_thread(self._normalize_source_for_session_key, event.source)
         session_key = self._session_key_for_source(_reasoning_source)
         self._show_reasoning = self._load_show_reasoning()
         # Effective model (session /model override wins) so per-model reasoning_overrides display.

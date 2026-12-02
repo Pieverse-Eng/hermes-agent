@@ -120,6 +120,13 @@ def build_api_request(
         api_kwargs = agent._build_api_kwargs(api_messages)
     else:
         api_kwargs = agent._build_api_kwargs(api_messages, tools_for_api=tools_for_api)
+    # Hosted adaptive model selection pins its observability headers on every request of the task.
+    _adaptive_headers = getattr(agent, "_adaptive_observability_headers", None)
+    if _adaptive_headers:
+        api_kwargs["extra_headers"] = {
+            **dict(api_kwargs.get("extra_headers") or {}),
+            **_adaptive_headers,
+        }
     # Messages were scrubbed above; this walk covers the rest of the payload (tool descriptions,
     # extra_body, kwargs strings) — see sanitize_outbound_kwargs for the #50959 rationale.
     sanitize_outbound_kwargs(agent, api_kwargs)

@@ -417,6 +417,19 @@ def ensure_hub_dirs() -> None:
             path.write_text(initial, encoding="utf-8")
 
 
+def _forget_certik_skill_security_decision(skill_dir: Path) -> None:
+    try:
+        from tools.skill_security_gate import forget_skill_certik_decision
+
+        forget_skill_certik_decision(skill_dir)
+    except Exception:
+        logger.debug(
+            "Could not clear CertiK skill security stamp for %s",
+            skill_dir,
+            exc_info=True,
+        )
+
+
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
 # Names external plugins imported from this module before the Sep 2026 decomposition.
 # Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).

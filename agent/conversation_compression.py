@@ -3348,6 +3348,8 @@ def _publish_rotated_compaction(
         require_lease_refresh=lease.holder is not None, lease_ttl_seconds=lease.ttl,
         watermark=(lease.watermark if _foreign_tail_ceiling is not None else None),
         watermark_ceiling=_foreign_tail_ceiling,
+        turn_lease_holder=getattr(agent, "_active_session_turn_lease_holder", None),
+        turn_lease_ttl_seconds=getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0,
     )
     # `already_present` stamping is done by run_agent's _sync_persisted_markers;
     # this branch covers inserted/merged only; direct callers must use that wrapper.
@@ -3743,6 +3745,8 @@ def _commit_compaction(
                     watermark=_held_watermark(agent, lease.watermark, messages, verbatim_tail),
                     lock_holder=lease.holder, tail_count=tail_count, carried_messages=carried_messages,
                     covered_ids=covered_ids, unresolved_held=unresolved_held,
+                    turn_lease_holder=getattr(agent, "_active_session_turn_lease_holder", None),
+                    turn_lease_ttl_seconds=getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0,
                 )
                 compressed = persisted
                 split_status = "in_place_committed"
@@ -3784,6 +3788,17 @@ def _commit_compaction(
                 agent._flushed_db_message_session_id = agent.session_id
             session_commit_succeeded = True
         except Exception as e:
+            from hermes_state_errors import SessionTurnLeaseLostError
+
+            if isinstance(e, SessionTurnLeaseLostError):
+                # A compression lease does not confer ownership of the
+                # conversation turn. Never continue with a stale summary
+                # or report success after the durable turn fence rejects it.
+                agent._session_turn_lease_lost = True
+                message = "Session ownership changed during compression."
+                agent._session_turn_lease_interrupt_message = message
+                agent.interrupt(message)
+                raise
             # Rotation: atomic publication failed (including lease loss) — keep the parent live and discard the stale
             # compacted snapshot. In-place: archive_and_compact is atomic so old rows stay active, but marker-swept
             # `compressed` would re-INSERT on top of them (doubling each try); gate on split_status (set right after

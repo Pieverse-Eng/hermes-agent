@@ -16,6 +16,7 @@ from agent.context_compressor import (
 from agent.memory_manager import sanitize_context
 from agent.message_sanitization import _sanitize_surrogates
 from hermes_cli.timefmt import coerce_epoch
+from tools.execution_scope import durable_tool_calls
 from hermes_state_common import (
     _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _ended_by_compression,
     _legacy_reset_child_sql, _placeholders, _sql_json_extract)
@@ -257,6 +258,14 @@ class SessionMessagesMixin:
         if _ended_by_compression(conn.execute(_ENDED_ROW_SQL, (session_id,)).fetchone()) and not allow_closed_compression_parent:
             raise CompressionSessionClosedError(session_id)
 
+    def _check_session_turn_write_guard(self, conn, session_id: str, turn_lease_holder: Optional[str],
+        turn_lease_ttl_seconds: float = 300.0) -> None:
+        """Fence compression commits inside their write transaction: only the turn-lease part of
+        :meth:`_check_transcript_write_guards` (no compression-lock or closed-parent check)."""
+        if turn_lease_holder:
+            self._check_transcript_write_guards(conn, session_id, None, turn_lease_holder=turn_lease_holder,
+                turn_lease_ttl_seconds=turn_lease_ttl_seconds, allow_closed_compression_parent=True)
+
     def _message_row_params(self, session_id: str, role: str, msg: Dict[str, Any], tool_calls: Any,
         message_timestamp: float, *, keep_reasoning: bool) -> tuple:
         """Bind values for ``_INSERT_MESSAGE_SQL`` from one message dict (*tool_calls* already parsed;
@@ -314,6 +323,8 @@ class SessionMessagesMixin:
         # Encode outside the write txn (display metadata first: log-order parity).
         msg["display_metadata"] = self._encode_display_metadata(display_metadata)
         tool_calls = _parse_tool_calls(tool_calls)
+        # No row holds the text of a room memory call (durable_tool_calls).
+        tool_calls = durable_tool_calls(tool_calls)
         message_timestamp = _coerce_timestamp(timestamp, time.time())
         params = self._message_row_params(
             session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=True)
@@ -520,6 +531,10 @@ class SessionMessagesMixin:
         for msg in messages:
             role = msg.get("role", "unknown")
             tool_calls = _parse_tool_calls(msg.get("tool_calls"))
+            # No row holds the text of a room memory call (durable_tool_calls).
+            # Every batch write comes through here: a turn flush, a fork, a
+            # compaction and a replaced transcript.
+            tool_calls = durable_tool_calls(tool_calls)
             message_timestamp = _coerce_timestamp(msg.get("timestamp"), now_ts)
             cur = conn.execute(_INSERT_MESSAGE_SQL, self._message_row_params(
                 session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=role == "assistant"))
@@ -817,7 +832,8 @@ class SessionMessagesMixin:
         lock_holder: Optional[str] = None, tail_count: int = 0,
         carried_messages: Optional[List[Dict[str, Any]]] = None,
         covered_ids: Optional[List[int]] = None,
-        unresolved_held: Optional[List[Dict[str, Any]]] = None) -> int:
+        unresolved_held: Optional[List[Dict[str, Any]]] = None, *,
+        turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> int:
         """Non-destructive in-place compaction under ONE session id: soft-archive the active rows (``active=0,
         compacted=1``: summarized away, still searchable) and insert *compacted_messages* as fresh active
         rows, atomically; returns the new ACTIVE count (= ``message_count``). *watermark* (compression
@@ -845,6 +861,9 @@ class SessionMessagesMixin:
         """
         from hermes_state import SessionCompressionInProgressError
         def _do(conn):
+            # *turn_lease_holder*: a compression lease does not confer ownership of the
+            # conversation turn; fence the commit like a transcript append.
+            self._check_session_turn_write_guard(conn, session_id, turn_lease_holder, turn_lease_ttl_seconds)
             if lock_holder is not None:
                 lock_row = conn.execute(_COMPRESSION_LOCK_ROW_SQL, (session_id,)).fetchone()
                 if lock_row is None or lock_row["holder"] != lock_holder or float(lock_row["expires_at"]) <= time.time():

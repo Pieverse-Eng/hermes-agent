@@ -15,6 +15,7 @@ from pathlib import Path
 # wiped (#57828) so early recovery provably runs before third-party imports (test_early_recovery).
 # The parser internals are imported lazily below because gateway tests stub ``sys.modules["dotenv"]``.
 import dotenv  # noqa: F401
+from hermes_cli.env_format import literal_env_values_enabled, parse_literal_env
 from utils import atomic_replace, fast_safe_load, load_yaml_file_readonly
 
 logger = logging.getLogger(__name__)
@@ -236,6 +237,10 @@ def _sanitize_loaded_credentials() -> None:
     corruption (Unicode lookalike glyphs from PDFs / rich-text editors, ZWSP from web pages) as opaque
     provider-side "invalid API key" errors (see #6843).
     """
+    # Hosted confidential values are opaque UTF-8 bytes. Rewriting them
+    # would change the credential after the supervisor authenticated it.
+    if literal_env_values_enabled():
+        return
     for key, value in list(os.environ.items()):
         if not any(key.endswith(suffix) for suffix in _CREDENTIAL_SUFFIXES):
             continue
@@ -270,6 +275,12 @@ def _load_dotenv_with_fallback(path: Path, *, override: bool, load_pass: int | N
     ``load_pass`` groups the layered files of one ``load_hermes_dotenv`` call: within a pass a later layer
     (project, managed) still sees the earlier layer's output, as it always did; only OTHER passes' output
     is peeled. A bare call (``hermes send``'s direct reload) is its own pass."""
+    if literal_env_values_enabled():
+        values = parse_literal_env(path.read_text(encoding="utf-8-sig"))
+        for key, value in values.items():
+            if override or key not in os.environ:
+                os.environ[key] = value
+        return
     raw = path.read_bytes()
     try:
         # utf-8-sig strips a leading BOM (PowerShell 5.1 / Notepad); plain utf-8 would keep U+FEFF on the
@@ -321,7 +332,9 @@ def _sanitize_env_file_if_needed(path: Path) -> None:
     """Pre-sanitize a .env file before python-dotenv reads it. Sniffs a leading BOM *before* any text
     decode: UTF-16 (Notepad "Unicode") is rewritten as clean UTF-8; UTF-32 is refused (left untouched) so
     we never fall through to the errors=replace corruption path."""
-    if not path.exists():
+    # Literal bundles are authenticated opaque data. Their decoder validates
+    # values; generic dotenv repairs must not silently edit them first.
+    if literal_env_values_enabled() or not path.exists():
         return
     try:
         from hermes_cli.config import _sanitize_env_lines

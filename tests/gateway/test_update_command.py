@@ -565,9 +565,26 @@ class TestSendUpdateNotification:
 
 
 # ---------------------------------------------------------------------------
-# /update in help and known_commands
+# /update gateway dispatch
 # ---------------------------------------------------------------------------
 
+
+class TestUpdateDispatch:
+    """Verify /update remains connected to the gateway dispatcher."""
+
+    @pytest.mark.asyncio
+    async def test_update_is_known_command(self):
+        """The real gateway dispatcher routes /update to its handler."""
+        from tests.gateway.restart_test_helpers import make_restart_runner
+
+        runner, _ = make_restart_runner()
+        handler = AsyncMock(return_value="update dispatched")
+        runner._handle_update_command = handler
+
+        result = await runner._handle_message(_make_event())
+
+        assert result == "update dispatched"
+        handler.assert_awaited_once()
 
 
 class TestWatchUpdateProgress:

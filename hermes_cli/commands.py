@@ -402,13 +402,44 @@ GATEWAY_KNOWN_COMMANDS: frozenset[str] = frozenset(
     for name in (cmd.name, *cmd.aliases))
 
 
+def resolve_gateway_command_token(name: str | None) -> str | None:
+    """Return the registered token that ``name`` resolves to in the gateway.
+
+    Exact names win.  When no exact command exists, the underscored form used
+    by Telegram menus is retried with underscores replaced by hyphens.  The
+    returned token is deliberately not canonicalized through ``CommandDef``:
+    callers such as the Matrix ``!command`` bridge need the exact dispatchable
+    spelling while preserving built-in aliases.
+
+    This covers both built-in commands (``GATEWAY_KNOWN_COMMANDS``) and
+    plugin-registered commands (looked up lazily).
+    """
+    if not name:
+        return None
+    raw_name = name.lower().lstrip("/")
+    candidates = [raw_name]
+    hyphenated = raw_name.replace("_", "-")
+    if hyphenated != raw_name:
+        candidates.append(hyphenated)
+
+    for candidate in candidates:
+        if candidate in GATEWAY_KNOWN_COMMANDS:
+            return candidate
+
+    plugin_names = {
+        plugin_name
+        for plugin_name, _description, _args_hint in _iter_plugin_command_entries()
+    }
+    for candidate in candidates:
+        if candidate in plugin_names:
+            return candidate
+    return None
+
+
 def is_gateway_known_command(name: str | None) -> bool:
     """True if ``name`` is a built-in or plugin gateway slash command (plugins looked
     up lazily); decides whether the gateway emits ``command:<name>`` hooks."""
-    if not name:
-        return False
-    return name in GATEWAY_KNOWN_COMMANDS or any(
-        plugin_name == name for plugin_name, _d, _h in _iter_plugin_command_entries())
+    return resolve_gateway_command_token(name) is not None
 
 
 # Commands with explicit mid-run handling (busy_policy != "reject"). Kept
@@ -435,7 +466,7 @@ def should_bypass_active_session(command_name: str | None) -> bool:
 
     See #10370, #4665, #5057, #6252.
     """
-    return resolve_command(command_name) is not None if command_name else False
+    return is_gateway_known_command(command_name)
 
 
 def _resolve_config_gates() -> set[str]:
@@ -488,9 +519,33 @@ def gateway_help_lines(allowed: Optional[Iterable[str]] = None) -> list[str]:
     return lines
 
 
-def _iter_plugin_command_entries() -> list[tuple[str, str, str]]:
+def _plugin_command_supports_platform(meta: dict, platform: str | None) -> bool:
+    """Return whether plugin command metadata should surface on *platform*."""
+    if not platform:
+        return True
+    configured = meta.get("platforms")
+    if configured is None:
+        return True
+    if isinstance(configured, str):
+        allowed = {configured.strip().lower()} if configured.strip() else set()
+    else:
+        try:
+            allowed = {
+                str(item).strip().lower()
+                for item in configured
+                if str(item).strip()
+            }
+        except TypeError:
+            allowed = set()
+    return platform.strip().lower() in allowed
+
+
+def _iter_plugin_command_entries(
+    platform: str | None = None,
+) -> list[tuple[str, str, str]]:
     """(name, description, args_hint) for ``PluginContext.register_command`` slash commands.
-    Lazy so importing this module never forces plugin discovery."""
+    Unless scoped (``platforms`` metadata) to other platforms, they surface on every gateway
+    menu. Lazy so importing this module never forces plugin discovery."""
     try:
         from hermes_cli.plugins import get_plugin_commands
         commands = get_plugin_commands() or {}
@@ -498,7 +553,9 @@ def _iter_plugin_command_entries() -> list[tuple[str, str, str]]:
         return []
     return [(name, str(meta.get("description") or f"Run /{name}"),
              str(meta.get("args_hint") or "").strip())
-            for name, meta in commands.items() if isinstance(name, str) and isinstance(meta, dict)]
+            for name, meta in commands.items()
+            if isinstance(name, str) and isinstance(meta, dict)
+            and _plugin_command_supports_platform(meta, platform)]
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----

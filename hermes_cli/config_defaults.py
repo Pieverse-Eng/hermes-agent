@@ -1991,6 +1991,11 @@ DEFAULT_CONFIG = {
                 "show_tip", "desktop_project", "close_terminal",
                 "apply_layout", "read_terminal", "read_window_below", "focus_pane",
             ],
+            # Non-core tools that should keep their full schemas in the
+            # model-facing array while all other plugin/MCP tools remain
+            # progressively disclosed. Use sparingly for host-managed,
+            # high-frequency tools that should be directly callable.
+            "always_visible_tools": [],
         },
         # Remote connector discovery/lifecycle through the Nous tool gateway.
         # The flag is the user's off switch; availability additionally requires

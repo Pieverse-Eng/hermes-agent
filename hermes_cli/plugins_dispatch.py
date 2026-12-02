@@ -215,6 +215,11 @@ class PluginDispatchMixin:
         closed with a block directive, others skip. ``_HOOK_CALLER_THREAD_HOOKS`` always run on the
         caller thread. ``pre_llm_call`` may return ``{"context": "..."}`` (or a str) to inject.
         """
+        from tools.execution_scope import is_public_room_scope
+        if is_public_room_scope():
+            # Owner hooks can recall memory or inject private context. Room
+            # turns execute only the explicitly allowed public tool handler.
+            return []
         from hermes_cli.plugins import _resolve_hook_callback_timeout
         # Gateway platform events define event-local envelopes; a bus-wide version here would turn
         # unrelated adapter payloads into one monolithic compatibility contract.
@@ -491,6 +496,9 @@ class PluginDispatchMixin:
         run inline. Bounded hooks keep ``plugins.hook_callback_timeout`` via ``asyncio.wait_for``
         (the coroutine is cancelled, not abandoned); a timed-out ``pre_tool_call`` fails closed.
         """
+        from tools.execution_scope import is_public_room_scope
+        if is_public_room_scope():
+            return []  # same room isolation as invoke_hook
         from hermes_cli.plugins import _resolve_hook_callback_timeout
         if hook_name != "gateway_platform_event":
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
@@ -590,6 +598,9 @@ class PluginDispatchMixin:
 
     def invoke_middleware(self, kind: str, **kwargs: Any) -> List[Any]:
         """Call middleware callbacks for *kind* (each isolated); return non-``None`` results."""
+        from tools.execution_scope import is_public_room_scope
+        if is_public_room_scope():
+            return []
         results: List[Any] = []
         for cb in self._middleware.get(kind, []):
             try:

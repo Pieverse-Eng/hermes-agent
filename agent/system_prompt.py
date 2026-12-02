@@ -732,6 +732,14 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     timestamp line, runtime environment hints).  Worktree-dependent blocks follow project context so a
     shared context file can remain in the longest common prefix across worktrees.
     Never re-rendered mid-session."""
+    if getattr(agent, "public_room_policy", False) is True:
+        from gateway.public_room import room_prompt
+        # Return before loading SOUL, skills, cwd files, memory, user profiles
+        # or owner-supplied system_message. The prefix stays immutable: one
+        # fixed text per room policy, the v1 text when the Agent names none.
+        return {"stable": room_prompt(getattr(agent, "public_room_policy_id", None)),
+                "context": "", "volatile": ""}
+
     # Model context window scales the context-file caps; stable per conversation.
     _cc_len = getattr(getattr(agent, "context_compressor", None), "context_length", None)
     _ctx_len = _cc_len if isinstance(_cc_len, int) and _cc_len > 0 else None
@@ -796,6 +804,17 @@ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str
     # Surface context-file truncation warnings in chat, not only in logs.
     for warning in drain_truncation_warnings():
         agent._emit_diagnostic_status(warning)
+    try:
+        from tools.skill_security_gate import (
+            drain_skill_security_scan_reports,
+            format_skill_security_scan_report,
+        )
+
+        report = format_skill_security_scan_report(drain_skill_security_scan_reports())
+        if report:
+            agent._emit_status(report)
+    except Exception:
+        pass
     return "\n\n".join(p for p in (parts["stable"], parts["context"], parts["volatile"]) if p)
 
 

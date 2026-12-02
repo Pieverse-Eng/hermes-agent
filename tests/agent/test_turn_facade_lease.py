@@ -49,25 +49,46 @@ def _agent(db, **overrides):
     return agent
 
 
-def _admit(agent, history=None):
+def _admit(agent, history=None, platform="cli"):
     return admit_durable_turn_lease(
         agent,
         session_id="s1",
         relay_turn_id="s1:t:abcd",
-        task_context={"session_id": "s1", "task_id": "t", "platform": "cli"},
+        task_context={"session_id": "s1", "task_id": "t", "platform": platform},
         conversation_history=history,
     )
 
 
 def test_no_lease_without_durable_row_or_when_persist_disabled():
+    # A fresh subordinate agent keeps its independent seed semantics (no lease before its row
+    # exists). Other callers admit even a first turn on an absent row (see
+    # test_first_turn_on_absent_row_is_admitted_and_keeps_seed).
     seed = [{"role": "user", "content": "hi"}]
-    admission = _admit(_agent(_Db(exists=False)), seed)
+    admission = _admit(_agent(_Db(exists=False)), seed, platform="subagent")
     assert admission.lease is None and admission.early_result is None
     assert admission.conversation_history is seed
 
     db = _Db()
     admission = _admit(_agent(db, _persist_disabled=True), seed)
     assert admission.lease is None and db.events == []
+
+
+def test_first_turn_on_absent_row_is_admitted_and_keeps_seed(monkeypatch):
+    """API callers may share even an absent session ID: the first turn takes the same lease
+    as every continuation, and the caller's seed survives because no row exists to reload."""
+    monkeypatch.setattr(
+        "agent.turn_liveness.resolve_turn_liveness_settings", lambda cfg: (None, 1.0)
+    )
+    db = _Db(exists=False)
+    agent = _agent(db)
+    seed = [{"role": "user", "content": "hi"}]
+    admission = _admit(agent, seed)
+    lease = admission.lease
+    assert isinstance(lease, DurableTurnLease)
+    assert admission.conversation_history is seed
+    assert not getattr(agent, "_session_db_created", False)
+    lease.release()
+    assert db.events == [("acquire", "s1", lease.holder), ("release", "s1", lease.holder)]
 
 
 def test_admission_sets_holder_attrs_and_release_clears_them(monkeypatch):

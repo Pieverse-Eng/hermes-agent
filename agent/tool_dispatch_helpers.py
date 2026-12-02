@@ -116,6 +116,16 @@ def _is_mcp_tool_parallel_safe(tool_name: str) -> bool:
         return False
 
 
+def _is_registered_tool_parallel_safe(tool_name: str) -> bool:
+    """Check the canonical registry for an explicit concurrency opt-in."""
+    try:
+        from tools.registry import registry
+
+        return registry.is_tool_parallel_safe(tool_name)
+    except Exception:
+        return False
+
+
 # Stateless catalog reads (rebuilt from the current tool-defs on every call) — parallel-safe.
 _PARALLEL_SAFE_BRIDGE_LOOKUPS = frozenset({"tool_search", "tool_describe"})
 
@@ -190,7 +200,12 @@ def _batch_admission(tool_call, execution_cwd: Optional[Path]) -> tuple[str, Lis
     if name in _PATH_SCOPED_TOOLS:
         scoped = _extract_parallel_scope_paths(name, args, execution_cwd=execution_cwd)
         return (name, scoped, name in _PATH_SCOPED_WRITERS) if scoped else None
-    if name in _PARALLEL_SAFE_TOOLS or name in _PARALLEL_SAFE_BRIDGE_LOOKUPS or _is_mcp_tool_parallel_safe(name):
+    if (
+        name in _PARALLEL_SAFE_TOOLS
+        or name in _PARALLEL_SAFE_BRIDGE_LOOKUPS
+        or _is_registered_tool_parallel_safe(name)
+        or _is_mcp_tool_parallel_safe(name)
+    ):
         return name, [], False
     return None
 
@@ -200,7 +215,9 @@ def _plan_tool_batch_segments(tool_calls, *, execution_cwd: Optional[Path] = Non
 
     Call order is preserved exactly (a later call never crosses an earlier barrier), so
     result order and side-effect boundaries match fully-sequential execution. Barriers:
-    ``_NEVER_PARALLEL_TOOLS``, unparseable/non-dict args, anything not parallel-safe.
+    ``_NEVER_PARALLEL_TOOLS``, unparseable/non-dict args, anything not parallel-safe
+    (not in ``_PARALLEL_SAFE_TOOLS``, not explicitly registered as parallel-safe, and
+    not an opted-in MCP tool).
     Path-scoped tools join a run only if they don't conflict with its reservations:
     reader↔reader overlap stays parallel; any overlap involving a writer closes the run so
     the call starts a NEW run after the conflicting one lands. Runs shorter than two calls

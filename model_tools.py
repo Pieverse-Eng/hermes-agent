@@ -219,6 +219,10 @@ def get_tool_definitions(enabled_toolsets: Optional[List[str]] = None, disabled_
     skip_tool_search_assembly returns raw schemas for every enabled tool — only
     the tool_search bridge should use it (it reads the real, uncollapsed catalog).
     """
+    from tools.execution_scope import proposal_available_tools
+    if proposal_available_tools() is not None:
+        skip_tool_search_assembly = True
+
     def compute():
         return _compute_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode,
                                          skip_tool_search_assembly=skip_tool_search_assembly)
@@ -270,11 +274,13 @@ def _tool_defs_cache_key(
         cfg_fp = file_signature(cfg_stat)
     except (FileNotFoundError, OSError, ImportError):
         cfg_fp = None
+    from tools.execution_scope import proposal_available_tools, bound_host_tools, compact_tool_disclosure
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
         frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope,
+        proposal_available_tools(), bound_host_tools(), compact_tool_disclosure(),
     )
 
 
@@ -511,6 +517,11 @@ def _compute_tool_definitions(enabled_toolsets: Optional[List[str]] = None, disa
     from tools.kanban_toolset_context import scoped_kanban_toolset_selection
     with scoped_kanban_toolset_selection(enabled_toolsets):
         filtered_tools = _apply_dynamic_schemas(registry.get_definitions(tools_to_include, quiet=quiet_mode))
+    available_tool_names = {t["function"]["name"] for t in filtered_tools}
+    from tools.execution_scope import proposal_available_tools, bound_host_tools
+    scope_tools = proposal_available_tools()
+    if scope_tools is not None:
+        filtered_tools = [tool for tool in filtered_tools if tool["function"]["name"] in scope_tools]
     global _last_resolved_tool_names
     _last_resolved_tool_names = [t["function"]["name"] for t in filtered_tools]
 
@@ -525,13 +536,23 @@ def _compute_tool_definitions(enabled_toolsets: Optional[List[str]] = None, disa
     except Exception as e:  # pragma: no cover — defensive
         logger.warning("Schema sanitization skipped: %s", e)
 
-    # Tool Search (progressive disclosure): replace MCP/plugin tools with the
-    # tool_search/describe/call bridge when the deferrable surface exceeds the
-    # configured share of the context window. Core tools are never deferred.
+    # Tool Search (progressive disclosure): replace eligible tool schemas with the
+    # tool_search/describe/call bridge. Core tools stay eager by default; explicit
+    # compact presentation can defer them without changing authorization.
     # Must be the LAST step (after sanitization); idempotent if called twice.
     try:
         from tools.tool_search import assemble_tool_defs, load_config as _load_ts_config
         ts_cfg = _load_ts_config()
+        if bound_host_tools():
+            from dataclasses import replace
+            # These are already authorized and required by this Run's workflow.
+            # Keep their normal sanitized schemas eager instead of making the
+            # model search/describe/call them through another bridge. Other
+            # owner tools retain their configured disclosure and permissions.
+            ts_cfg = replace(ts_cfg, always_visible_tools=(
+                ts_cfg.always_visible_tools | bound_host_tools()
+                | ({'send_message', 'clarify'} & available_tool_names)
+            ))
         if not skip_tool_search_assembly and ts_cfg.enabled != "off":
             assembly = assemble_tool_defs(filtered_tools, context_length=_resolve_active_context_length(), config=ts_cfg)
             if assembly.activated and not quiet_mode:
@@ -885,6 +906,10 @@ def handle_function_call(
     it (single-fire contract). enabled/disabled_toolsets scope the Tool Search
     bridge catalog to this session's grant (None = unrestricted).
     """
+    from tools.execution_scope import execution_scope_error
+    blocked = execution_scope_error(function_name)
+    if blocked:
+        return blocked
     function_args = coerce_tool_args(function_name, function_args)
     if not isinstance(function_args, dict):
         function_args = {}

@@ -49,11 +49,8 @@ from gateway.config import Platform
 
 logger = logging.getLogger(__name__)
 
-LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply"
-LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
-LINE_LOADING_URL = "https://api.line.me/v2/bot/chat/loading/start"
-LINE_CONTENT_URL_FMT = "https://api-data.line.me/v2/bot/message/{message_id}/content"
-LINE_BOT_INFO_URL = "https://api.line.me/v2/bot/info"
+DEFAULT_LINE_API_BASE_URL = "https://api.line.me"
+DEFAULT_LINE_DATA_API_BASE_URL = "https://api-data.line.me"
 LINE_PER_BUBBLE_CHARS = 5000  # LINE hard limit
 LINE_SAFE_BUBBLE_CHARS = 4500  # conservative chunking limit
 LINE_MAX_MESSAGES_PER_CALL = 5
@@ -221,9 +218,14 @@ def _allowed_for_source(
 class _LineClient:
     """Thin aiohttp wrapper around the LINE Messaging API (no ``line-bot-sdk`` dependency)."""
 
-    def __init__(self, channel_access_token: str, *, timeout: float = 15.0) -> None:
+    def __init__(
+        self, channel_access_token: str, *, timeout: float = 15.0,
+        api_base_url: str = DEFAULT_LINE_API_BASE_URL, data_api_base_url: Optional[str] = None,
+    ) -> None:
         self._token = channel_access_token
         self._timeout = timeout
+        self._api_base_url = api_base_url.rstrip("/")
+        self._data_api_base_url = (data_api_base_url or api_base_url).rstrip("/")
         self._headers = {"Authorization": f"Bearer {channel_access_token}", "Content-Type": "application/json"}
 
     @staticmethod
@@ -239,10 +241,10 @@ class _LineClient:
                     raise RuntimeError(f"LINE {label} {resp.status}: {body[:200]}")
 
     async def reply(self, reply_token: str, messages: List[Dict[str, Any]]) -> None:
-        await self._post_messages(LINE_REPLY_URL, "reply", {"replyToken": reply_token, "messages": messages})
+        await self._post_messages(f"{self._api_base_url}/v2/bot/message/reply", "reply", {"replyToken": reply_token, "messages": messages})
 
     async def push(self, chat_id: str, messages: List[Dict[str, Any]]) -> None:
-        await self._post_messages(LINE_PUSH_URL, "push", {"to": chat_id, "messages": messages})
+        await self._post_messages(f"{self._api_base_url}/v2/bot/message/push", "push", {"to": chat_id, "messages": messages})
 
     async def loading(self, chat_id: str, seconds: int = 60) -> None:
         """Loading indicator (DM only). LINE rejects this for groups/rooms."""
@@ -252,13 +254,14 @@ class _LineClient:
         clamped = max(5, min(60, (seconds // 5) * 5 or 5))  # LINE: 5-step increments, max 60
         try:
             async with self._session(5.0) as session:
-                await session.post(LINE_LOADING_URL, headers=self._headers, json={"chatId": chat_id, "loadingSeconds": clamped})
+                await session.post(f"{self._api_base_url}/v2/bot/chat/loading/start", headers=self._headers,
+                                   json={"chatId": chat_id, "loadingSeconds": clamped})
         except Exception as exc:  # best-effort; never raise
             logger.debug("LINE loading indicator failed: %s", exc)
 
     async def fetch_content(self, message_id: str) -> bytes:
         async with self._session(30.0) as session:
-            url = LINE_CONTENT_URL_FMT.format(message_id=message_id)
+            url = f"{self._data_api_base_url}/v2/bot/message/{_urlquote(message_id, safe='')}/content"
             async with session.get(url, headers={"Authorization": f"Bearer {self._token}"}) as resp:
                 if resp.status >= 400:
                     raise RuntimeError(f"LINE content {resp.status}")
@@ -269,7 +272,7 @@ class _LineClient:
         import aiohttp  # noqa: F401 — ImportError must escape the swallow-all below
         try:
             async with self._session(10.0) as session:
-                async with session.get(LINE_BOT_INFO_URL, headers=self._headers) as resp:
+                async with session.get(f"{self._api_base_url}/v2/bot/info", headers=self._headers) as resp:
                     return None if resp.status >= 400 else (await resp.json()).get("userId")
         except Exception:
             return None
@@ -335,11 +338,26 @@ def _truthy_env(name: str, default: bool = False) -> bool:
 
 
 def _credentials(config) -> Tuple[str, str]:
-    """Return ``(channel_access_token, channel_secret)`` from scoped secrets, then ``extra``."""
+    """Return ``(channel_access_token, channel_secret)`` from scoped secrets, then the platform
+    ``token`` (set by the hosted Channel Gateway), then ``extra``."""
     extra = getattr(config, "extra", {}) or {}
     return (
-        _get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN") or extra.get("channel_access_token", ""),
+        _get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN") or getattr(config, "token", "")
+        or extra.get("channel_access_token", ""),
         _get_scoped_secret("LINE_CHANNEL_SECRET") or extra.get("channel_secret", ""))
+
+
+def _api_base_urls(extra: Dict[str, Any]) -> Tuple[str, str]:
+    """``(api_base_url, data_api_base_url)``. A hosted Channel Gateway proxies both APIs behind one
+    base URL, so a custom API base doubles as the data API base unless that is set too."""
+    api_base_url = (
+        _get_scoped_secret("LINE_API_BASE_URL") or extra.get("api_base_url") or DEFAULT_LINE_API_BASE_URL
+    ).rstrip("/")
+    data_api_base_url = (
+        _get_scoped_secret("LINE_DATA_API_BASE_URL") or extra.get("data_api_base_url")
+        or (DEFAULT_LINE_DATA_API_BASE_URL if api_base_url == DEFAULT_LINE_API_BASE_URL else api_base_url)
+    ).rstrip("/")
+    return api_base_url, data_api_base_url
 
 
 def _coerce(cast: Callable[[Any], Any], value: Any, default: Any) -> Any:
@@ -362,7 +380,13 @@ _OUTBOUND_MEDIA = {
 _INBOUND_MEDIA_EXT = {"image": ".jpg", "audio": ".m4a", "video": ".mp4", "file": ".bin"}
 _INBOUND_AV_CACHERS = {"audio": cache_audio_from_bytes_async, "video": cache_video_from_bytes_async}
 _LIFECYCLE_EVENTS = frozenset({"follow", "unfollow", "join", "leave"})
-_ENV_SEED_KEYS = (("LINE_PORT", "port", int), ("LINE_HOST", "host", None), ("LINE_PUBLIC_URL", "public_url", None))
+# Later rows win for the same key: the hosted Channel Gateway aliases (LINE_WEBHOOK_*) yield to
+# the upstream names.
+_ENV_SEED_KEYS = (
+    ("LINE_WEBHOOK_PORT", "port", int), ("LINE_PORT", "port", int),
+    ("LINE_WEBHOOK_HOST", "host", None), ("LINE_HOST", "host", None),
+    ("LINE_WEBHOOK_PATH", "webhook_path", None), ("LINE_API_BASE_URL", "api_base_url", None),
+    ("LINE_DATA_API_BASE_URL", "data_api_base_url", None), ("LINE_PUBLIC_URL", "public_url", None))
 
 
 class LineAdapter(BasePlatformAdapter):
@@ -382,10 +406,19 @@ class LineAdapter(BasePlatformAdapter):
             return _csv_set(_get_scoped_secret(env, "")) | set(extra.get(key, []))
 
         self.channel_access_token, self.channel_secret = _credentials(config)
-        # Host ``None`` → dual-stack bind (see DEFAULT_HOST); empty string collapses to None.
-        self.webhook_host = env_or("LINE_HOST", "host", DEFAULT_HOST) or DEFAULT_HOST
-        self.webhook_port = _coerce(int, env_or("LINE_PORT", "port", DEFAULT_WEBHOOK_PORT), DEFAULT_WEBHOOK_PORT)
-        self.webhook_path = extra.get("webhook_path", DEFAULT_WEBHOOK_PATH)
+        self.api_base_url, self.data_api_base_url = _api_base_urls(extra)
+        # Host ``None`` → dual-stack bind (see DEFAULT_HOST); empty string collapses to None. The
+        # ``webhook_*`` / ``LINE_WEBHOOK_*`` aliases are the hosted Channel Gateway-managed names.
+        self.webhook_host = (
+            _get_scoped_secret("LINE_HOST") or _get_scoped_secret("LINE_WEBHOOK_HOST")
+            or extra.get("host") or extra.get("webhook_host") or DEFAULT_HOST)
+        self.webhook_port = _coerce(int, (
+            _get_scoped_secret("LINE_PORT") or _get_scoped_secret("LINE_WEBHOOK_PORT")
+            or extra.get("port") or extra.get("webhook_port") or DEFAULT_WEBHOOK_PORT), DEFAULT_WEBHOOK_PORT)
+        self.webhook_path = (
+            _get_scoped_secret("LINE_WEBHOOK_PATH") or extra.get("webhook_path") or DEFAULT_WEBHOOK_PATH)
+        if not self.webhook_path.startswith("/"):
+            self.webhook_path = f"/{self.webhook_path}"
         # Required for media when the bind isn't publicly reachable.
         self.public_base_url = (env_or("LINE_PUBLIC_URL", "public_url") or "").rstrip("/")
         self.allow_all = _truthy_env("LINE_ALLOW_ALL_USERS", bool(extra.get("allow_all_users", False)))
@@ -426,7 +459,8 @@ class LineAdapter(BasePlatformAdapter):
         tok_hash = hashlib.sha256(self.channel_access_token.encode()).hexdigest()[:16]
         if not self._acquire_platform_lock("line", tok_hash, "LINE channel"):
             return False
-        self._client = _LineClient(self.channel_access_token)
+        self._client = _LineClient(
+            self.channel_access_token, api_base_url=self.api_base_url, data_api_base_url=self.data_api_base_url)
         try:  # best-effort self-userId for self-echo filtering (LINE rarely echoes anyway)
             self._bot_user_id = await self._client.get_bot_user_id()
         except Exception as exc:
@@ -517,8 +551,7 @@ class LineAdapter(BasePlatformAdapter):
             return
         if self._bot_user_id and source.get("userId", "") == self._bot_user_id:
             return
-        if not _allowed_for_source(source, allow_all=self.allow_all, user_ids=self.allowed_users,
-                                   group_ids=self.allowed_groups, room_ids=self.allowed_rooms):
+        if not self._is_source_allowed(source):
             logger.info("LINE: rejecting unauthorized source %s", source)
             return
         if event_type == "message":
@@ -529,6 +562,22 @@ class LineAdapter(BasePlatformAdapter):
             logger.info("LINE: lifecycle event %s from %s", event_type, source)
         else:
             logger.debug("LINE: ignoring event type %r", event_type)
+
+    def _is_source_allowed(self, source: Dict[str, Any]) -> bool:
+        """Apply static LINE gates plus live DM pairing grants."""
+        if _allowed_for_source(source, allow_all=self.allow_all, user_ids=self.allowed_users,
+                               group_ids=self.allowed_groups, room_ids=self.allowed_rooms):
+            return True
+        if (source or {}).get("type") != "user":
+            return False
+        user_id = (source or {}).get("userId", "")
+        if not user_id:
+            return False
+        try:
+            from gateway.pairing import PairingStore
+            return PairingStore().is_approved("line", user_id)
+        except Exception:
+            return False
 
     async def _handle_message_event(self, event: Dict[str, Any]) -> None:
         msg = event.get("message") or {}
@@ -927,7 +976,8 @@ async def _standalone_send(
     """Out-of-process Push delivery for cron jobs detached from the gateway (no inbound event → no
     reply token). ``thread_id`` is ignored (no threads); ``media_files`` need the webhook server."""
     extra = getattr(pconfig, "extra", {}) or {}
-    token = _get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN") or extra.get("channel_access_token", "")
+    token = (_get_scoped_secret("LINE_CHANNEL_ACCESS_TOKEN") or getattr(pconfig, "token", "")
+             or extra.get("channel_access_token", ""))
     if not token or not chat_id:
         return send_error("LINE standalone send: missing token or chat_id")
     messages = _text_messages(message or "") or [_text_message("")]
@@ -935,7 +985,9 @@ async def _standalone_send(
         messages.append(_text_message(f"[{len(media_files)} attachment(s) generated; not deliverable from cron]"))
         messages = messages[:LINE_MAX_MESSAGES_PER_CALL]
     try:
-        await _LineClient(token).push(chat_id, messages)
+        api_base_url, data_api_base_url = _api_base_urls(extra)
+        await _LineClient(token, api_base_url=api_base_url, data_api_base_url=data_api_base_url).push(
+            chat_id, messages)
         return {"success": True, "message_id": None}
     except Exception as exc:
         return send_error(str(exc))

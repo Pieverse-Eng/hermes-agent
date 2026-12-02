@@ -82,6 +82,12 @@ def _record_kanban_budget_exhausted(
         )
 
 
+def _is_public_room(agent) -> bool:
+    """Whether this turn is one reply in a shared room (``tools/execution_scope``)."""
+    from tools.execution_scope import is_public_room_scope
+    return getattr(agent, "public_room_policy", False) is True or is_public_room_scope()
+
+
 def _drop_verification_continuation_scaffolding(messages) -> None:
     """Remove verification-continuation nudges in place; only the synthetic nudges carry
     these flags, so the real attempted final answer persisted to state.db survives."""
@@ -143,6 +149,11 @@ def _resolve_budget_fallback(
             if _pending_verification_response_previewed:
                 agent._response_was_previewed = True
             preserved_verification_fallback = True
+        elif _is_public_room(agent):
+            # A room reply has a fixed number of model requests. Its loop ended
+            # without an answer: do not ask the model for a closing summary, fail
+            # the Run and give the room no text (finalize_turn stamps the error).
+            _turn_exit_reason = "public_room_model_budget"
         else:
             # _handle_max_iterations makes one extra toolless request for a summary.
             agent._emit_diagnostic_status(
@@ -504,6 +515,9 @@ def finalize_turn(
         _pending_verification_response_previewed=_pending_verification_response_previewed,
         logger=logger,
     )
+    room_model_budget_stop = str(_turn_exit_reason) == "public_room_model_budget"
+    if room_model_budget_stop:
+        failed = True
 
     # Loop exits that are failures in their own right (outer-loop error cap, shutdown, context
     # that could not be shrunk) carry the verdict the UI descriptor needs; a bare
@@ -664,6 +678,9 @@ def finalize_turn(
         if failed:
             result["error"] = final_response or str(_turn_exit_reason)
         stamp_failure(result, _exit_failure.reason, _exit_failure.retryable)
+    if room_model_budget_stop:
+        from tools.execution_scope import PUBLIC_ROOM_MODEL_BUDGET_ERROR
+        result["error"] = PUBLIC_ROOM_MODEL_BUDGET_ERROR
     # Cleanup failures are surfaced, but the response is returned either way (#8049).
     if _cleanup_errors:
         result["cleanup_errors"] = _cleanup_errors

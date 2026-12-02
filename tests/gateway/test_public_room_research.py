@@ -1375,8 +1375,14 @@ MOA_MODEL = {"model": {"provider": "moa", "default": "default"}}
 
 
 def moa_turn(prompt="public"):
-    from hermes_cli.moa_config import encode_moa_turn
-    return encode_moa_turn(prompt, {})
+    """The hidden one-shot MoA marker that the conversation loop decodes."""
+    import base64
+    import json
+
+    from hermes_cli.moa_config import MOA_MARKER_PREFIX, resolve_moa_preset
+
+    payload = {"prompt": prompt, "config": resolve_moa_preset({}, None)}
+    return MOA_MARKER_PREFIX + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
 
 
 @contextmanager

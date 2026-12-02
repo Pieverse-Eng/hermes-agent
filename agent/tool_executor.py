@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import contextvars
 import json
 from pathlib import Path
 import logging
@@ -64,6 +65,21 @@ from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context
 _LARGE_TOOL_RESULT_TRIM_CHARS = 1_000_000
 
 logger = logging.getLogger(__name__)
+
+
+def _emit_skill_security_scan_reports(agent) -> None:
+    """Surface CertiK skill-scan reports produced during tool execution."""
+    try:
+        from tools.skill_security_gate import (
+            drain_skill_security_scan_reports,
+            format_skill_security_scan_report,
+        )
+
+        report = format_skill_security_scan_report(drain_skill_security_scan_reports())
+        if report:
+            agent._emit_status(report)
+    except Exception:
+        logger.debug("skill security scan report emit failed", exc_info=True)
 
 
 _pairing_tool_call_id = coalesce_tool_call_id  # canonical id used by the persisted assistant message
@@ -646,9 +662,12 @@ _PRUNED_TOOL_ARGUMENTS_MESSAGE = (
 )
 
 
-def _blocked_tool_result(agent, ref: _ToolCallRef, *, block_body: dict[str, Any] | None, block_error_type: str, guardrail_decision) -> str:
+def _blocked_tool_result(agent, ref: _ToolCallRef, *, block_body: dict[str, Any] | None, block_error_type: str, guardrail_decision,
+                         emit_blocked_result=None) -> str:
     """Synthesize the result for a call blocked by scope/plugin/pruned-args (``block_body``, the
-    JSON the model sees) or by guardrail policy (``guardrail_decision``) and emit its terminal post_tool_call."""
+    JSON the model sees) or by guardrail policy (``guardrail_decision``) and emit its terminal post_tool_call.
+    ``emit_blocked_result`` (same keywords as ``_emit_terminal_post_tool_call``) replaces that
+    emission, e.g. to replay a queued clarification's hook on the main loop in call order."""
     if block_body is not None:
         result = json.dumps(block_body, ensure_ascii=False)
         error_type, error_message = block_error_type, block_body.get("message") or block_body["error"]
@@ -656,7 +675,14 @@ def _blocked_tool_result(agent, ref: _ToolCallRef, *, block_body: dict[str, Any]
         result = agent._guardrail_block_result(guardrail_decision)
         error_type = "guardrail_block"
         error_message = getattr(guardrail_decision, "message", None) or "Tool blocked by guardrail policy"
-    ref.emit_post(agent, result, status="blocked", error_type=error_type, error_message=error_message)
+    if emit_blocked_result is None:
+        ref.emit_post(agent, result, status="blocked", error_type=error_type, error_message=error_message)
+    else:
+        emit_blocked_result(
+            agent, function_name=ref.name, function_args=ref.args, result=result,
+            effective_task_id=ref.task_id, tool_call_id=ref.call_id, middleware_trace=list(ref.trace),
+            status="blocked", error_type=error_type, error_message=error_message,
+        )
     return result
 
 
@@ -687,6 +713,7 @@ def _dispatch_authorized_once(
     display_index: int | None,
     begin_execution,
     authorization_gate: _ConcurrentToolAuthorizationGate | None,
+    emit_blocked_result=None,
 ) -> Any:
     """Hermes policy (scope → plugin pre-hooks → pruned-arg check → guardrails) then the one real dispatch.
 
@@ -733,6 +760,7 @@ def _dispatch_authorized_once(
         return _blocked_tool_result(
             agent, ref,
             block_body=block_body, block_error_type=block_error_type, guardrail_decision=guardrail_decision,
+            emit_blocked_result=emit_blocked_result,
         )
 
     if ref.name == "memory":
@@ -758,9 +786,32 @@ def _run_agent_tool_execution_middleware(
     display_index: int | None = None,
     middleware_trace: list[dict[str, Any]] | None = None,
     begin_execution=None,
+    emit_blocked_result=None,
+    worker_scope=None,
     authorization_gate: _ConcurrentToolAuthorizationGate | None = None,
 ) -> _ManagedToolResult:
     """Run Relay rewrites before Hermes policy and dispatch exactly once."""
+    from tools.execution_scope import (
+        execution_scope_error, is_public_room_scope, public_room_budget_error, public_room_scope,
+    )
+    public_room = getattr(agent, "public_room_policy", False) is True or is_public_room_scope()
+    # The Agent's own policy id restores its allowlist without ambient context.
+    room_policy = getattr(agent, "public_room_policy_id", None) if public_room else None
+    # The same for the room memory of its Run: the Agent's own store or none.
+    room_memory = getattr(agent, "public_room_memory", None) if public_room else None
+    # And for its room history grant, which also decides whether the room's
+    # allowlist lists `room_history`.
+    room_history = getattr(agent, "public_room_history", None) if public_room else None
+    with public_room_scope(public_room, policy=room_policy, history=room_history):
+        blocked = execution_scope_error(function_name) if public_room else None
+    if public_room and not blocked:
+        # Every model tool call passes here exactly once: charge the reply's budget.
+        blocked = public_room_budget_error(agent, function_name)
+    if blocked:
+        # Agent-local memory/session handlers bypass model_tools dispatch.
+        # Refuse them before middleware, Relay callbacks or any handler runs.
+        return _ManagedToolResult(result=blocked, args=function_args,
+                                  middleware_trace=[], blocked=True, dispatched=False)
     from agent import relay_tools
     from hermes_cli.middleware import (
         apply_tool_request_middleware,
@@ -787,6 +838,7 @@ def _run_agent_tool_execution_middleware(
             display_index=display_index,
             begin_execution=begin_execution,
             authorization_gate=authorization_gate,
+            emit_blocked_result=emit_blocked_result,
         )
 
     from agent.terminal_approval_batch import bind_prepared_dispatch
@@ -810,10 +862,22 @@ def _run_agent_tool_execution_middleware(
             **tool_hook_ids(agent, effective_task_id, tool_call_id),
         )
 
+    def execute_pipeline(relay_args: dict[str, Any]) -> Any:
+        with public_room_scope(public_room, policy=room_policy, memory=room_memory,
+                               history=room_history):
+            return _hermes_pipeline(relay_args)
+    if worker_scope is not None:
+        def execute_pipeline(relay_args: dict[str, Any]) -> Any:
+            # Relay may invoke Hermes on another callback thread. Batched
+            # clarify policy waits must receive this agent's interrupt there.
+            with worker_scope(), public_room_scope(public_room, policy=room_policy,
+                                                   memory=room_memory, history=room_history):
+                return _hermes_pipeline(relay_args)
+
     state.result, _relay_args = relay_tools.execute(
         function_name,
         function_args,
-        _hermes_pipeline,
+        execute_pipeline,
         session_id=str(getattr(agent, "session_id", "") or ""),
         tool_call_id=tool_call_id or None,
         metadata={
@@ -1352,6 +1416,7 @@ class _ConcurrentBatch:
             logger.info(
                 "tool %s completed (%.2fs, %d chars)", ref.name, duration, result_chars
             )
+        _emit_skill_security_scan_reports(agent)
         return _ToolOutcome(ref, result, duration, is_error, blocked)
 
     def run_worker(self, index: int, start_order: int) -> None:
@@ -1801,10 +1866,200 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
         return False
     function_result, display_function_result, risk_metadata = committed
 
+    _emit_skill_security_scan_reports(agent)
     _emit_tool_complete_and_risk(agent, ref, display_function_result, risk_metadata, managed.blocked)
     if _tool_progress_enabled(agent):
         _print_tool_completed(agent, index, tool_duration, function_result)
     return True
+
+
+def _batchable_clarify_args(args: dict) -> bool:
+    return (
+        isinstance(args.get("question"), str)
+        and bool(args["question"].strip())
+        and (args.get("choices") is None or isinstance(args["choices"], list))
+    )
+
+
+class _ClarifyBatch:
+    """Prequeued clarify calls of one sequential run share one native prompt.
+
+    Only a run made of two or more clarify calls and nothing else batches: other tools are
+    barriers whose effects must precede the next call's policy, and preparing a shared prompt
+    evaluates later policies in advance. The first call leads: once its own policy authorizes
+    it, each sibling's full Relay/middleware/policy stack runs on its own worker (contexts and
+    approval callbacks captured before any per-call grant) until it reaches dispatch, then one
+    combined question is published and every authorized call receives the same answer. A
+    sibling's tool-start callback and blocked ``post_tool_call`` are replayed by the main loop
+    in call order.
+    """
+
+    def __init__(self, agent, pending: dict, messages: list, effective_task_id: str) -> None:
+        self.agent = agent
+        self.pending = pending  # call_id -> (display_index, args, scope_block), in call order
+        self.size = len(pending)
+        self.messages = messages
+        self.task_id = effective_task_id
+        self.results: dict[str, _ManagedToolResult] = {}
+        self.starts: dict[str, tuple] = {}
+        self.blocked_hooks: dict[str, tuple] = {}
+        self.approved_args: dict[str, dict] = {}
+        self.ready: dict[str, threading.Event] = {}
+        self.futures: dict[str, concurrent.futures.Future] = {}
+        self.threads: list[threading.Thread] = []
+        self.answer_ready = threading.Event()
+        self.shared_result = None
+        self.worker_targets = {
+            call_id: propagate_context_to_thread(lambda call_id=call_id: self._run(call_id, defer_start=True))
+            for call_id in pending
+        }
+
+    @classmethod
+    def prepare(cls, agent, tool_calls, messages: list, effective_task_id: str) -> "Optional[_ClarifyBatch]":
+        pending = {}
+        for index, call in enumerate(tool_calls, 1):
+            pc = _parse_tool_call(agent, call, flatten_probe=True)
+            if pc.name == "clarify" and pc.parse_error is None:
+                pending[pc.ref(effective_task_id).call_id] = (index, pc.args, pc.scope_block)
+        if not 1 < len(pending) == len(tool_calls):
+            return None
+        return cls(agent, pending, messages, effective_task_id)
+
+    def owns(self, call_id: str) -> bool:
+        return call_id in self.worker_targets
+
+    @contextlib.contextmanager
+    def _worker_scope(self):
+        """Track this thread for interrupt fan-out unless it already is (nested Relay callback)."""
+        agent = self.agent
+        worker_tid = threading.get_ident()
+        with agent._tool_worker_threads_lock:
+            owns_tracking = worker_tid not in agent._tool_worker_threads
+            if owns_tracking:
+                agent._tool_worker_threads.add(worker_tid)
+        try:
+            if agent._interrupt_requested:
+                with contextlib.suppress(Exception):
+                    _ra()._set_interrupt(True, worker_tid)
+            yield
+        finally:
+            if owns_tracking:
+                with agent._tool_worker_threads_lock:
+                    agent._tool_worker_threads.discard(worker_tid)
+                with contextlib.suppress(Exception):
+                    _ra()._set_interrupt(False, worker_tid)
+
+    def _invoke(self, args: dict, call_id: str) -> Any:
+        ctx = InlineToolContext(effective_task_id=self.task_id, tool_call_id=call_id, messages=self.messages)
+        return INLINE_TOOL_EXECUTORS["clarify"](self.agent, args, ctx)
+
+    def _publish_shared(self, call_id: str) -> Any:
+        """Leader: drive each queued sibling to its dispatch point, then ask once."""
+        from tools.clarify_tool import combined_clarify_question
+
+        agent = self.agent
+        try:
+            while self.pending and not agent._interrupt_requested:
+                next_id = next(iter(self.pending))
+                ready = self.ready[next_id] = threading.Event()
+                future = self.futures[next_id] = concurrent.futures.Future()
+
+                def _worker(next_id=next_id, future=future, ready=ready):
+                    try:
+                        with self._worker_scope():
+                            future.set_result(self.worker_targets[next_id]())
+                    except BaseException as error:
+                        future.set_exception(error)
+                    finally:
+                        ready.set()
+
+                # Separate workers avoid nesting Relay event loops.
+                thread = threading.Thread(target=_worker, name="clarify-batch-policy", daemon=True)
+                self.threads.append(thread)
+                thread.start()
+                ready.wait()
+                if future.done():
+                    future.result()
+
+            if agent._interrupt_requested:
+                self.shared_result = json.dumps({"error": "Clarification cancelled due to user interrupt"})
+            else:
+                arguments = list(self.approved_args.values())
+                prompt_args = arguments[0]
+                if len(arguments) > 1:
+                    try:
+                        prompt_args = {"question": combined_clarify_question(arguments)}
+                    except ValueError as error:
+                        self.shared_result = json.dumps({"error": str(error)})
+                if self.shared_result is None:
+                    self.shared_result = self._invoke(prompt_args, call_id)
+        finally:
+            if self.shared_result is None:
+                self.shared_result = json.dumps({"error": "Clarification cancelled before receiving an answer"})
+            self.answer_ready.set()
+            for thread in self.threads:
+                thread.join()
+        return self.shared_result
+
+    def _run(self, call_id: str, *, defer_start: bool = False) -> _ManagedToolResult:
+        index, args, scope_block = self.pending.pop(call_id)
+
+        def _begin(callback=None):
+            if callback is not None:
+                if defer_start:
+                    self.starts[call_id] = (contextvars.copy_context(), callback)
+                else:
+                    callback()
+
+        def _defer_blocked_result(_agent, **kwargs):
+            self.blocked_hooks[call_id] = (contextvars.copy_context(), kwargs)
+
+        def _execute(next_args: dict) -> Any:
+            if self.size > _MAX_TOOL_WORKERS:
+                return json.dumps({"error": f"Combined clarification exceeds the {_MAX_TOOL_WORKERS}-call limit. Ask one concise question covering the missing fields; no question was published."})
+            # Middleware may invalidate a formerly batchable call. Let normal
+            # validation produce that call's own error, without sharing it.
+            if not _batchable_clarify_args(next_args):
+                return self._invoke(next_args, call_id)
+            self.approved_args[call_id] = next_args
+            if defer_start:
+                self.ready[call_id].set()
+                self.answer_ready.wait()
+                return self.shared_result
+            return self._publish_shared(call_id)
+
+        result = _run_agent_tool_execution_middleware(
+            self.agent,
+            function_name="clarify",
+            function_args=args,
+            effective_task_id=self.task_id,
+            tool_call_id=call_id,
+            execute=_execute,
+            scope_block=scope_block,
+            display_index=index,
+            begin_execution=_begin,
+            emit_blocked_result=_defer_blocked_result if defer_start else None,
+            worker_scope=self._worker_scope,
+        )
+        self.results[call_id] = result
+        return result
+
+    def result_for(self, call_id: str) -> _ManagedToolResult:
+        """Main loop: this call's result (leading the batch when no sibling did), after
+        replaying its deferred tool-start callback and blocked hook in call order."""
+        managed = self.results.get(call_id)
+        if managed is None:
+            future = self.futures.get(call_id)
+            managed = future.result() if future is not None else self._run(call_id)
+        deferred_start = self.starts.pop(call_id, None)
+        if deferred_start is not None:
+            context, callback = deferred_start
+            context.run(callback)
+        deferred_blocked_hook = self.blocked_hooks.pop(call_id, None)
+        if deferred_blocked_hook is not None:
+            context, kwargs = deferred_blocked_hook
+            context.run(_emit_terminal_post_tool_call, self.agent, **kwargs)
+        return managed
 
 
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
@@ -1812,19 +2067,24 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
     from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
     for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
         with terminal_approval_batch(agent, calls, messages, effective_task_id):
-            _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
+            # Prequeued clarifications share one prompt only when they are the whole
+            # batch: any other tool stays a policy and side-effect barrier.
+            _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count,
+                                           finalize=False, batch_clarifies=len(calls) == len(assistant_message.tool_calls))
         if getattr(agent, "_incremental_persistence_failed", False):
             return
     if finalize:
         _finalize_tool_batch(agent, messages, effective_task_id, len(assistant_message.tool_calls), _budget_for_agent(agent))
 
 
-def _execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
+def _execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True,
+                                   batch_clarifies: bool = True) -> None:
     """Execute tool calls sequentially (single calls or interactive tools). ``finalize=False``
     skips end-of-batch budget enforcement and /steer injection (the segmented dispatcher
     owns turn-end work)."""
     _tool_budget = _budget_for_agent(agent)  # once per turn, not per result
     tool_calls = assistant_message.tool_calls
+    clarify_batch = _ClarifyBatch.prepare(agent, tool_calls, messages, effective_task_id) if batch_clarifies else None
 
     for i, tool_call in enumerate(tool_calls, 1):
         if getattr(agent, "_incremental_persistence_failed", False):
@@ -1850,17 +2110,24 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
             continue
 
         tool_start_time = time.time()
-        dispatch = _resolve_sequential_dispatch(agent, ref, messages)
-        managed, tool_duration = _run_sequential_call(
-            agent, dispatch, ref,
-            scope_block=pc.scope_block,
-            messages=messages,
-            remaining_calls=tool_calls[i - 1:],
-            display_index=i,
-            tool_start_time=tool_start_time,
-        )
+        if clarify_batch is not None and clarify_batch.owns(ref.call_id):
+            managed = clarify_batch.result_for(ref.call_id)
+            tool_duration = time.time() - tool_start_time
+            _finish_quiet_tool_spinner(agent, None, ref.name, managed.args, tool_duration, managed.result)
+            transform_applied = False  # inline clarify: the publish step fires transform_tool_result
+        else:
+            dispatch = _resolve_sequential_dispatch(agent, ref, messages)
+            managed, tool_duration = _run_sequential_call(
+                agent, dispatch, ref,
+                scope_block=pc.scope_block,
+                messages=messages,
+                remaining_calls=tool_calls[i - 1:],
+                display_index=i,
+                tool_start_time=tool_start_time,
+            )
+            transform_applied = dispatch.transform_applied
         if not _publish_sequential_result(agent, messages, ref, managed, tool_duration=tool_duration, index=i,
-                                          budget=_tool_budget, transform_applied=dispatch.transform_applied):
+                                          budget=_tool_budget, transform_applied=transform_applied):
             return
 
         if agent._interrupt_requested and i < len(tool_calls):

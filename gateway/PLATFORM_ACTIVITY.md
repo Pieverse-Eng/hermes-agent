@@ -98,7 +98,8 @@ The owning behavior suites are `test_platform_activity.py`,
 acceptance must additionally exercise the exact runtime image and supervisor
 together before enabling the hosted cohort.
 
-`gateway/run.py`, `gateway/slash_commands.py`, and the base platform adapter are
+`gateway/run.py` and its `gateway/run_*.py` modules, `gateway/slash_commands.py`
+and its `gateway/slash_commands_*.py` modules, and the base platform adapter are
 activity-owned execution surfaces. Blocking work in those modules must use
 `platform_to_thread` or `platform_run_in_executor`; the worker-ownership
 regression rejects raw asyncio executor submission so a newly added command or

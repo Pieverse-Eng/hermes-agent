@@ -18,6 +18,7 @@ from typing import IO, Callable, Protocol
 from hermes_constants import get_hermes_home
 from tools.tool_output_truncate import head_tail_split, truncation_notice
 from hermes_cli._subprocess_compat import windows_hide_flags
+from agent.output_redaction import capture_output_redactor
 
 # Sentinel capacity for full-fidelity capture: large enough that the collector
 # never evicts, so bounded and unbounded modes share one code path.
@@ -48,6 +49,8 @@ class _BoundedOutputCollector:
         self._spill_fh: IO[str] | None = None
         self._spill_chars = 0
         self._spill_capped = False
+        # Explicit scoped output secrets, captured on the constructing thread.
+        self._output_redactor = capture_output_redactor()
 
     def _maybe_spill(self, text: str) -> None:
         """Tee ``text`` to the spill file (opened lazily on first overflow)."""
@@ -102,41 +105,55 @@ class _BoundedOutputCollector:
         if not text:
             return
         with self._lock:
-            text_len = len(text)
-            # Spill tee activates at the first overflow, then mirrors every chunk.
-            if self._spill_path is not None and (
-                self._spill_fh is not None or self._total_chars + text_len > self.max_chars):
-                self._maybe_spill(text)
-            self._total_chars += text_len
-            start = 0
+            # Filter scoped secrets before byte budgets, the spill tee and rendering.
+            if self._output_redactor is not None:
+                text = self._output_redactor.feed(text)
+            self._append_text(text)
 
-            if self._head_chars < self._head_limit:
-                take = min(self._head_limit - self._head_chars, text_len)
-                if take:
-                    self._head.append(text[:take])
-                    self._head_chars += take
-                    start = take
+    def finish(self) -> None:
+        """Finish filtering at EOF, before rendering or closing the spill."""
+        with self._lock:
+            if self._output_redactor is not None:
+                self._append_text(self._output_redactor.finish())
 
-            remaining = text_len - start
-            if remaining <= 0 or self._tail_limit <= 0:
-                return
-            if remaining >= self._tail_limit:
-                self._tail.clear()
-                self._tail.append(text[-self._tail_limit :])
-                self._tail_chars = self._tail_limit
-                return
+    def _append_text(self, text: str) -> None:
+        if not text:
+            return
+        text_len = len(text)
+        # Spill tee activates at the first overflow, then mirrors every chunk.
+        if self._spill_path is not None and (
+            self._spill_fh is not None or self._total_chars + text_len > self.max_chars):
+            self._maybe_spill(text)
+        self._total_chars += text_len
+        start = 0
 
-            chunk = text[start:]
-            self._tail.append(chunk)
-            self._tail_chars += len(chunk)
-            while (excess := self._tail_chars - self._tail_limit) > 0:
-                first = self._tail[0]
-                if len(first) <= excess:
-                    self._tail.popleft()
-                    self._tail_chars -= len(first)
-                else:
-                    self._tail[0] = first[excess:]
-                    self._tail_chars -= excess
+        if self._head_chars < self._head_limit:
+            take = min(self._head_limit - self._head_chars, text_len)
+            if take:
+                self._head.append(text[:take])
+                self._head_chars += take
+                start = take
+
+        remaining = text_len - start
+        if remaining <= 0 or self._tail_limit <= 0:
+            return
+        if remaining >= self._tail_limit:
+            self._tail.clear()
+            self._tail.append(text[-self._tail_limit :])
+            self._tail_chars = self._tail_limit
+            return
+
+        chunk = text[start:]
+        self._tail.append(chunk)
+        self._tail_chars += len(chunk)
+        while (excess := self._tail_chars - self._tail_limit) > 0:
+            first = self._tail[0]
+            if len(first) <= excess:
+                self._tail.popleft()
+                self._tail_chars -= len(first)
+            else:
+                self._tail[0] = first[excess:]
+                self._tail_chars -= excess
 
     def render(self, *, suffix: str = "") -> str:
         """Render within ``max_chars``, preserving a required status suffix."""
@@ -392,6 +409,10 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: "t
                 output.append(tail)
         except Exception:
             pass
+        # End of stream: flush the scoped output filter. Not when *stop* handed the pipe to
+        # another reader — a failed handoff resumes draining into this same filter.
+        if stop is None or not stop.is_set():
+            output.finish()
 
 
 def _drain_fd_select(proc, fd: int, output: _BoundedOutputCollector, decoder, stop=None) -> None:

@@ -26,7 +26,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import cached_property, wraps
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 from hermes_constants import get_hermes_home, get_process_hermes_home, hermes_home_key
 from registration_lifecycle import replacement_coordinator
@@ -378,6 +378,18 @@ class PluginContext:
         logger.info("Plugin '%s' registered %s: %s", self.manifest.name, label, registry_name)
         return handle
 
+    def register_api_capability(self, name: str, probe: Callable) -> None:
+        """Report a plugin's actual API readiness; this grants no tools or permissions."""
+        if not isinstance(name, str) or not name or len(name) > 64 or not all(
+            c.isascii() and (c.isalnum() or c == "_") for c in name
+        ) or not callable(probe):
+            raise ValueError("Invalid API capability registration")
+        owner = self.manifest.key or self.manifest.name
+        existing = self._manager._api_capabilities.get(name)
+        if existing and existing[0] != owner:
+            raise ValueError("API capability already registered")
+        self._manager._api_capabilities[name] = (owner, probe)
+
     @property
     def llm(self) -> Any:
         """Host-owned :class:`agent.plugin_llm.PluginLlm` facade: completions on the user's active
@@ -457,6 +469,7 @@ class PluginContext:
         self, name: str, toolset: str, schema: dict, handler: Callable,
         check_fn: Callable | None = None, requires_env: list | None = None, is_async: bool = False,
         description: str = "", emoji: str = "", override: bool = False,
+        parallel_safe: bool = False,
     ) -> Optional[PluginRegistration]:
         """Register a tool in the global registry and track it as plugin-provided. ``override=True``
         replaces a same-named built-in (without it a name claimed by another toolset is rejected) and
@@ -483,7 +496,7 @@ class PluginContext:
         registry.register(
             name=name, toolset=toolset, schema=schema, handler=handler, check_fn=check_fn,
             requires_env=requires_env, is_async=is_async, description=description, emoji=emoji,
-            override=override, scope=scope,
+            parallel_safe=parallel_safe, override=override, scope=scope,
         )
         registered = registry.snapshot_registration(name, scope=scope)
         handle = None
@@ -676,11 +689,14 @@ class PluginContext:
     @_serialized_replacement
     def register_command(
         self, name: str, handler: Callable, description: str = "", args_hint: str = "",
-        argument_mode: str | None = None,
+        argument_mode: str | None = None, platforms: Iterable[str] | str | None = None,
     ) -> Optional[PluginRegistration]:
         """Register an in-session slash command (``/name``); handler ``fn(raw_args: str) -> str | None``
         (sync or async). ``args_hint`` (e.g. ``"<file>"``) lets adapters like Discord surface an argument
-        field; without it the command registers parameterless there but still accepts trailing text."""
+        field; without it the command registers parameterless there but still accepts trailing text.
+
+        ``platforms`` optionally limits which gateway-native menus surface the
+        command. Dispatch remains platform-agnostic."""
         clean = name.lower().strip().lstrip("/").replace(" ", "-")
         if not clean:
             logger.warning("Plugin '%s' tried to register a command with an empty name.", self.manifest.name)
@@ -692,11 +708,25 @@ class PluginContext:
                                "with a built-in command. Skipping.", self.manifest.name, clean)
                 return
         hint = (args_hint or "").strip()
+        if platforms is None:
+            normalized_platforms = None
+        else:
+            raw_platforms = [platforms] if isinstance(platforms, str) else platforms
+            normalized_platforms = tuple(
+                sorted(
+                    {
+                        str(platform).strip().lower()
+                        for platform in raw_platforms
+                        if str(platform).strip()
+                    }
+                )
+            )
         entry = {
             "handler": handler, "description": description or "Plugin command",
             "plugin": self.manifest.name, "plugin_key": self.plugin_id, "args_hint": hint,
             "argument_mode": argument_mode if argument_mode in {"options", "text", "mixed"}
             else ("text" if hint else None),
+            "platforms": normalized_platforms,
         }
         return self._register_entry("command", clean, self._manager._plugin_commands, entry,
                                     "Plugin %s registered command: /%s", clean)
@@ -1199,6 +1229,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # metadata), portable MCP servers, auxiliary tasks, approval transports, Slack action handlers
         # (matcher, callback, plugin_name), platform handler factories (lowercase platform -> list).
         self._plugins: Dict[str, LoadedPlugin] = {}
+        # Plugin API readiness probes: name -> (owner plugin key, probe).
+        self._api_capabilities: Dict[str, tuple[str, Callable]] = {}
         self._hooks: Dict[str, List[Callable]] = {}
         # Fallback hooks registered by a memory provider before general discovery.
         self._memory_hook_registrations: Dict[Tuple[str, str], List[PluginRegistration]] = {}
@@ -1313,6 +1345,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             loaded_before = frozenset(k for k, p in self._plugins.items() if not p.error and not p.deferred)
             if force:
                 self.unload()  # the ledger owns teardown of process-global registries
+                self._api_capabilities.clear()
             if env_var_enabled("HERMES_SAFE_MODE"):
                 logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
                 self._discovered = True
@@ -1344,6 +1377,27 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 raise
         # Outside the lock: a listener (the gateway's re-wire) may read the registry from another thread.
         self._notify_plugin_loaded(loaded_before)
+
+    def api_capabilities(self, available_tools: Set[str]) -> Dict[str, dict]:
+        """Probe only successfully loaded plugins; do not leak failure details."""
+        import json
+
+        results = {}
+        for name, (owner, probe) in self._api_capabilities.items():
+            loaded = self._plugins.get(owner)
+            if not loaded or not loaded.enabled:
+                continue
+            try:
+                value = probe(frozenset(available_tools))
+                if not isinstance(value, dict):
+                    raise ValueError("API capability must be an object")
+                encoded = json.dumps(value, allow_nan=False)
+                if len(encoded.encode("utf-8")) > 32768:
+                    raise ValueError("API capability exceeds response budget")
+                results[name] = json.loads(encoded)
+            except Exception:
+                results[name] = {"ready": False, "reason": "probe_unavailable"}
+        return results
 
     def _re_register_config_hooks_after_force(self) -> None:
         """Restore config-owned shell hooks/outbound webhooks after a force clear; each guarded

@@ -1412,6 +1412,11 @@ def dump_api_request_debug(
     agent, api_kwargs: Dict[str, Any], *, reason: str, error: Optional[Exception] = None
 ) -> Optional[Path]:
     """Dump the request body from api_kwargs (minus transport keys) for debugging provider 4xx failures."""
+    from tools.execution_scope import PUBLIC_ROOM_MEMORY_POLICY
+    if getattr(agent, "public_room_policy_id", None) == PUBLIC_ROOM_MEMORY_POLICY:
+        # The request of a memory room holds the notes of its squad. They stay
+        # in the room memory: no file gets a copy that a clear cannot remove.
+        return None
     try:
         body = {k: v for k, v in copy.deepcopy(api_kwargs).items() if v is not None and k != "timeout"}
         api_key = None
@@ -2389,6 +2394,29 @@ def _pre_tool_block_message(agent, function_name, function_args, effective_task_
 
 
 def invoke_tool(agent, function_name: str, function_args: dict, effective_task_id: str,
+                 tool_call_id: Optional[str] = None, messages: list = None,
+                 pre_tool_block_checked: bool = False,
+                 skip_tool_request_middleware: bool = False,
+                 tool_request_middleware_trace: Optional[List[Dict[str, Any]]] = None,
+                 skip_tool_execution_middleware: bool = False) -> str:
+    """Keep direct/local tool invocation inside the Agent's immutable room policy."""
+    from tools.execution_scope import public_room_scope, is_public_room_scope, execution_scope_error
+    room = getattr(agent, "public_room_policy", False) is True or is_public_room_scope()
+    with public_room_scope(room, policy=getattr(agent, "public_room_policy_id", None) if room else None,
+                           memory=getattr(agent, "public_room_memory", None) if room else None,
+                           history=getattr(agent, "public_room_history", None) if room else None):
+        blocked = execution_scope_error(function_name) if room else None
+        if blocked:
+            return blocked
+        return _invoke_tool(agent, function_name, function_args, effective_task_id,
+                            tool_call_id=tool_call_id, messages=messages,
+                            pre_tool_block_checked=pre_tool_block_checked,
+                            skip_tool_request_middleware=skip_tool_request_middleware,
+                            tool_request_middleware_trace=tool_request_middleware_trace,
+                            skip_tool_execution_middleware=skip_tool_execution_middleware)
+
+
+def _invoke_tool(agent, function_name: str, function_args: dict, effective_task_id: str,
                  tool_call_id: Optional[str] = None, messages: list = None,
                  pre_tool_block_checked: bool = False,
                  skip_tool_request_middleware: bool = False,

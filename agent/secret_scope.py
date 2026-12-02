@@ -20,6 +20,7 @@ from contextvars import ContextVar, Token
 from pathlib import Path
 from typing import Dict, Mapping, NamedTuple, Optional, Tuple
 
+from hermes_cli.env_format import literal_env_values_enabled, parse_literal_env
 from utils import file_signature
 
 
@@ -342,9 +343,13 @@ def load_env_file(env_path: Path) -> Dict[str, str]:
     external secrets over it).
     """
     key = str(env_path)
+    # Hosted literal profiles (``HERMES_ENV_LITERAL_VALUES=1``) decode
+    # KEY=JSON-string values; the mode is part of the memo identity so a
+    # mode change never serves a map parsed with the other format.
+    literal = literal_env_values_enabled()
     try:
         with open(env_path, "rb") as handle:
-            fingerprint = file_signature(os.fstat(handle.fileno()))
+            fingerprint = (literal, file_signature(os.fstat(handle.fileno())))
             with _ENV_FILE_CACHE_LOCK:
                 cached = _ENV_FILE_CACHE.get(key)
                 if cached is not None and cached[0] == fingerprint:
@@ -353,13 +358,14 @@ def load_env_file(env_path: Path) -> Dict[str, str]:
             raw = handle.read()
             # Same descriptor: a rewrite that landed between the fstat and the read is parsed but not
             # stored under the pre-write fingerprint.
-            settled = file_signature(os.fstat(handle.fileno())) == fingerprint
+            settled = (literal, file_signature(os.fstat(handle.fileno()))) == fingerprint
     except OSError:
         # Gone or unreadable: drop any entry so a stale map cannot outlive the file.
         invalidate_env_file_cache(env_path)
         return {}
 
-    secrets = _parse_env_text(_decode_env_bytes(raw))
+    text = _decode_env_bytes(raw)
+    secrets = parse_literal_env(text) if literal else _parse_env_text(text)
     if settled:
         with _ENV_FILE_CACHE_LOCK:
             _ENV_FILE_CACHE[key] = (fingerprint, dict(secrets))

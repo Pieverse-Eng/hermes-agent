@@ -13,13 +13,17 @@ import json
 import logging
 import os
 import secrets
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Optional
 
 from gateway.whatsapp_identity import expand_whatsapp_aliases, normalize_whatsapp_identifier
-from hermes_constants import get_default_hermes_root, get_hermes_dir, get_hermes_home
+from hermes_constants import (
+    get_default_hermes_root, get_hermes_dir, get_hermes_home, get_process_hermes_home,
+    reset_hermes_home_override, set_hermes_home_override,
+)
 from utils import atomic_json_write, file_signature
 
 logger = logging.getLogger(__name__)
@@ -160,27 +164,97 @@ def _write_allowlist_env(env_var: str, ids: list) -> None:
         save_env_value(env_var, ",".join(ids)) if ids else remove_env_value(env_var)
 
 
-def _sync_allowlist_add(platform: str, user_id: str) -> None:
-    """Add ``user_id`` to the platform allowlist env var IF one is configured."""
-    configured = _configured_allowlist(platform)
-    if configured is None:
-        return
-    env_var, ids = configured
-    if "*" in ids or str(user_id) in ids:
-        return
-    _write_allowlist_env(env_var, [*ids, str(user_id)])
+def _read_allowlist_mirror(env_var: str, store) -> tuple[str, bool]:
+    """Read the store's current allowlist and whether its process env may change."""
+    from agent.secret_scope import build_profile_secret_scope, current_secret_scope, is_multiplex_active
+
+    isolated = is_multiplex_active() or store._home.resolve() != get_process_hermes_home().resolve()
+    if isolated or current_secret_scope() is not None:
+        # Request scopes are snapshots. Reload after each mutation so a later
+        # approval/revoke cannot overwrite or resurrect an earlier change.
+        current = build_profile_secret_scope(store._home).get(env_var, "")
+    else:
+        # A standalone CLI may receive its allowlist only through the process
+        # environment. Preserve that behavior for the process's own home.
+        current = _read_allowlist_env(env_var)
+    return (current or "").strip(), not isolated
 
 
-def _iter_live_gateway_adapters():
-    """Yield adapters from the in-process GatewayRunner, if one is running."""
-    runner = None
-    with contextlib.suppress(Exception):
-        from gateway.run import _gateway_runner_ref
-        runner = _gateway_runner_ref()
+def _write_allowlist_mirror(env_var: str, value: Optional[str], store, *, update_process_env: bool) -> None:
+    """Write to the owning profile without changing another profile's env."""
+    from hermes_cli.config import remove_env_value, save_env_value
+
+    token = set_hermes_home_override(store._home)
+    try:
+        kwargs = {} if update_process_env else {"update_process_env": False}
+        if value is None:
+            remove_env_value(env_var, **kwargs)
+        else:
+            save_env_value(env_var, value, **kwargs)
+    finally:
+        reset_hermes_home_override(token)
+
+
+def _sync_allowlist_add(platform: str, user_id: str, store=None) -> None:
+    """Add ``user_id`` to the platform allowlist env var IF one is configured.
+
+    A ``PairingStore`` mirrors into its OWN profile's allowlist (never another
+    profile's env); without a store the active scope's allowlist is used.
+    """
+    if store is None:
+        configured = _configured_allowlist(platform)
+        if configured is None:
+            return
+        env_var, ids = configured
+        if "*" in ids or str(user_id) in ids:
+            return
+        _write_allowlist_env(env_var, [*ids, str(user_id)])
+        return
+    env_var = _allowlist_env_for_platform(platform)
+    if not env_var:
+        return
+    try:
+        current, update_process_env = _read_allowlist_mirror(env_var, store)
+        if not current:
+            return  # No allowlist configured — leave the gateway open.
+        ids = _split_allowlist(current)
+        if "*" in ids or str(user_id) in ids:
+            return  # Already covered.
+        _write_allowlist_mirror(env_var, ",".join([*ids, str(user_id)]), store,
+                                update_process_env=update_process_env)
+    except Exception:
+        # Best-effort: the pairing store grant still authorizes via the union,
+        # so a failure here degrades to "grant recorded but not mirrored".
+        pass
+
+
+def _iter_live_gateway_adapters(store):
+    """Yield the owning store's adapters from the in-process GatewayRunner."""
+    try:
+        # No live runner exists unless its module is already loaded. Importing
+        # it here can bootstrap environment state from a CLI/request's home.
+        module = sys.modules.get("gateway.run")
+        runner_ref = getattr(module, "_gateway_runner_ref", None)
+        runner = runner_ref() if runner_ref is not None else None
+    except Exception:
+        return
     if runner is None:
         return
-    mappings = [getattr(runner, "adapters", None) or {}, *(getattr(runner, "_profile_adapters", None) or {}).values()]
-    for mapping in mappings:
+
+    def owns_store(candidate):
+        if candidate is store:
+            return True
+        directory = getattr(candidate, "_dir", None)
+        return directory is not None and Path(directory).resolve() == store._dir.resolve()
+
+    if owns_store(getattr(runner, "pairing_store", None)):
+        for adapter in (getattr(runner, "adapters", None) or {}).values():
+            if adapter is not None:
+                yield adapter
+    pairing_stores = getattr(runner, "pairing_stores", None) or {}
+    for profile, mapping in (getattr(runner, "_profile_adapters", None) or {}).items():
+        if not owns_store(pairing_stores.get(profile)):
+            continue
         for adapter in (mapping or {}).values():
             if adapter is not None:
                 yield adapter
@@ -204,40 +278,59 @@ def _purge_allowlist_entries(entries, platform: str, user_id: str):
     return entries
 
 
-def _sync_live_adapter_allowlist_remove(platform: str, user_id: str) -> None:
-    """Clear revoked principals from in-process adapter ``_allow_from`` snapshots,
-    so intake does not keep authorizing from a stale snapshot until restart."""
+def _sync_live_adapter_allowlist_remove(platform: str, user_id: str, store) -> None:
+    """Clear revoked principals from the owning store's in-process adapter snapshots.
+
+    WhatsApp snapshots ``_allow_from`` and LINE snapshots ``allowed_users`` at
+    construction. Intake must stop trusting revoked entries immediately,
+    including when removing the sole entry also removes the env key.
+    """
     platform_name = (platform or "").strip().lower()
     if not platform_name or not str(user_id or "").strip():
         return
-    for adapter in _iter_live_gateway_adapters():
+    for adapter in _iter_live_gateway_adapters(store):
         if _adapter_platform_name(adapter) != platform_name:
             continue
-        if hasattr(adapter, "_allow_from"):
-            with contextlib.suppress(Exception):
-                adapter._allow_from = _purge_allowlist_entries(set(adapter._allow_from or ()), platform_name, user_id)
+        for attribute in ("_allow_from", "allowed_users"):
+            if hasattr(adapter, attribute):
+                with contextlib.suppress(Exception):
+                    setattr(adapter, attribute,
+                            _purge_allowlist_entries(getattr(adapter, attribute), platform_name, user_id))
         extra = getattr(getattr(adapter, "config", None), "extra", None)
-        if isinstance(extra, dict) and "allow_from" in extra:
-            with contextlib.suppress(Exception):
-                extra["allow_from"] = _purge_allowlist_entries(extra.get("allow_from"), platform_name, user_id)
+        for key in ("allow_from", "allowed_users"):
+            if isinstance(extra, dict) and key in extra:
+                with contextlib.suppress(Exception):
+                    extra[key] = _purge_allowlist_entries(extra.get(key), platform_name, user_id)
 
 
-def _sync_allowlist_remove(platform: str, user_id: str) -> None:
-    """Remove ``user_id`` (and WhatsApp alias equivalents) from the allowlist.
+def _sync_allowlist_remove(platform: str, user_ids: list, store) -> None:
+    """Remove users (and WhatsApp alias equivalents) in one allowlist write.
 
     Approve mirrors a normalized phone while revoke is often given a JID/device
     form, so matching uses alias rules -- exact delete would leave the sender authorized.
     An unconfigured allowlist is left alone (config-only snapshots are not touched).
+    Also clears matching entries from the owning profile's platform adapter
+    snapshots so sole-entry revocation is effective without a gateway restart.
     """
-    configured = _configured_allowlist(platform)
-    if configured is None:
+    env_var = _allowlist_env_for_platform(platform)
+    if not env_var:
         return
-    env_var, ids = configured
-    remaining = _purge_allowlist_entries(ids, platform, user_id)
-    if len(remaining) == len(ids):
-        return  # Not present.
-    _write_allowlist_env(env_var, remaining)
-    _sync_live_adapter_allowlist_remove(platform, user_id)
+    try:
+        current, update_process_env = _read_allowlist_mirror(env_var, store)
+        if not current:
+            return  # No allowlist configured — do not touch config-only snapshots.
+        ids = _split_allowlist(current)
+        remaining = ids
+        for user_id in user_ids:
+            remaining = _purge_allowlist_entries(remaining, platform, user_id)
+        if len(remaining) == len(ids):
+            return  # Not present.
+        _write_allowlist_mirror(env_var, ",".join(remaining) if remaining else None, store,
+                                update_process_env=update_process_env)
+    except Exception:
+        pass
+    for user_id in user_ids:
+        _sync_live_adapter_allowlist_remove(platform, user_id, store)
 
 
 def _load_json_file(path: Path) -> dict:
@@ -328,6 +421,8 @@ class PairingStore:
             root = get_default_hermes_root()
             profile_home = root if profile == "default" else root / "profiles" / profile
         self._dir = get_hermes_dir("platforms/pairing", "pairing", home=profile_home) if profile else _default_pairing_dir()
+        # The home whose allowlist mirror and live adapters this store owns.
+        self._home = profile_home if profile else get_hermes_home()
         self._dir.mkdir(parents=True, exist_ok=True)
         # Merge the alternate old/new layout so upgrades cannot split approvals.
         _migrate_split_pairing_dirs(home=profile_home, active=self._dir)
@@ -339,6 +434,11 @@ class PairingStore:
     def profile(self) -> Optional[str]:
         """Profile name this store is scoped to, or None for the global store."""
         return self._profile
+
+    @property
+    def home(self) -> Path:
+        """Hermes home captured when this store was constructed."""
+        return self._home
 
     def _pending_path(self, platform: str) -> Path:
         return self._dir / f"{platform}-pending.json"
@@ -405,6 +505,54 @@ class PairingStore:
             for uid, info in self._load_json(self._approved_path(p)).items()
         ]
 
+    def replace_approved(self, platform: str, users: list) -> list:
+        """Atomically replace one platform's approved-user store.
+
+        This is the control-plane counterpart to ``approve_code()``.  It updates
+        the pairing grant file Hermes reads on every authorization check, but it
+        deliberately does not mutate static ``*_ALLOWED_USERS`` environment
+        allowlists.  Hosted platforms can therefore project their DB-owned
+        allowlist into a live gateway process without rewriting operator-owned
+        env config.
+
+        ``users`` accepts either strings or dictionaries with ``user_id`` /
+        ``userId`` plus optional ``user_name`` / ``userName``.  Existing
+        metadata is preserved for users that remain approved.
+        """
+        normalized_platform = str(platform or "").strip().lower()
+        if not normalized_platform:
+            raise ValueError("platform is required")
+        if not isinstance(users, list):
+            raise TypeError("users must be a list")
+
+        with self._lock:
+            existing = self._load_json(self._approved_path(normalized_platform))
+            desired: dict[str, dict] = {}
+            now = time.time()
+            for item in users:
+                user_name = ""
+                if isinstance(item, str):
+                    raw_user_id = item
+                elif isinstance(item, dict):
+                    raw_user_id = item.get("user_id") or item.get("userId") or item.get("id")
+                    user_name = str(item.get("user_name") or item.get("userName") or item.get("name") or "")
+                else:
+                    continue
+                normalized_user_id = _normalize_user_id(normalized_platform, raw_user_id)
+                if not normalized_user_id:
+                    continue
+                existing_key = next(iter(_matching_ids(normalized_platform, existing, normalized_user_id)), None)
+                previous = existing.get(existing_key, {}) if existing_key else {}
+                if not isinstance(previous, dict):
+                    previous = {}
+                desired[normalized_user_id] = {
+                    "user_name": user_name or previous.get("user_name", ""),
+                    "approved_at": previous.get("approved_at", now),
+                }
+            self._save_json(self._approved_path(normalized_platform), desired)
+
+        return [{"platform": normalized_platform, "user_id": uid, **info} for uid, info in desired.items()]
+
     def _approve_user(self, platform: str, user_id: str, user_name: str = "") -> None:
         """Add a user to the approved list. Must be called under self._lock."""
         approved = self._load_json(self._approved_path(platform))
@@ -413,23 +561,42 @@ class PairingStore:
             del approved[approved_user_id]
         approved[normalized_user_id] = {"user_name": user_name, "approved_at": time.time()}
         self._save_json(self._approved_path(platform), approved)
-        # Mirror the grant into the operator's allowlist when one is configured.
-        _sync_allowlist_add(platform, normalized_user_id)
+        # Mirror the grant into this store's allowlist when one is configured.
+        _sync_allowlist_add(platform, normalized_user_id, self)
 
-    def revoke(self, platform: str, user_id: str) -> bool:
-        """Remove a user from the approved list. Returns True if found."""
+    def _revoke_approved(self, platform: str, user_id: Optional[str]) -> int:
+        """Revoke matching approvals (all when ``user_id`` is None) and mirror once. Must hold self._lock."""
         path = self._approved_path(platform)
-        with self._lock:
-            approved = self._load_json(path)
-            matching_ids = _matching_ids(platform, approved, user_id)
-            if not matching_ids:
-                return False
+        approved = self._load_json(path)
+        matching_ids = list(approved) if user_id is None else _matching_ids(platform, approved, user_id)
+        if matching_ids:
             for approved_user_id in matching_ids:
                 del approved[approved_user_id]
             self._save_json(path, approved)
             # Keep the allowlist mirror in sync (no-op if added by other means).
-            _sync_allowlist_remove(platform, user_id)
-            return True
+            _sync_allowlist_remove(platform, matching_ids, self)
+        return len(matching_ids)
+
+    def revoke(self, platform: str, user_id: str) -> bool:
+        """Remove a user from the approved list. Returns True if found."""
+        if user_id is None:
+            return False
+        with self._lock:
+            return bool(self._revoke_approved(platform, user_id))
+
+    def revoke_pairings(
+        self, platform: str, user_id: Optional[str] = None, *, pending_only: bool = False,
+    ) -> tuple[int, int, list]:
+        """Revoke one user's or all platform pairings under the store lock.
+
+        Returns approved and pending removal counts plus the remaining approved
+        records. Account-wide removal writes the approved file and allowlist
+        mirror once; ``pending_only`` leaves existing grants unchanged.
+        """
+        with self._lock:
+            removed = 0 if pending_only else self._revoke_approved(platform, user_id)
+            pending = self.clear_pending(platform, user_id)
+            return removed, pending, self.list_approved(platform)
 
     # ----- Pending codes -----
 
@@ -550,13 +717,20 @@ class PairingStore:
                     })
         return results
 
-    def clear_pending(self, platform: str = None) -> int:
-        """Clear all pending requests. Returns count removed."""
+    def clear_pending(self, platform: str = None, user_id: str = None) -> int:
+        """Clear pending requests, optionally for one user of one platform. Returns count removed."""
+        if user_id is not None and platform is None:
+            raise ValueError("A user-scoped clear requires a platform")
         with self._lock:
             count = 0
             for p in self._platforms(platform, "pending"):
-                count += len(self._load_json(self._pending_path(p)))
-                self._save_json(self._pending_path(p), {})
+                pending = self._load_json(self._pending_path(p))
+                retained = {} if user_id is None else {
+                    key: entry for key, entry in pending.items()
+                    if not isinstance(entry, dict) or not _user_ids_match(p, str(entry.get("user_id", "")), user_id)
+                }
+                count += len(pending) - len(retained)
+                self._save_json(self._pending_path(p), retained)
         return count
 
     # ----- Rate limiting and lockout -----

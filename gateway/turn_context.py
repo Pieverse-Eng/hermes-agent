@@ -53,6 +53,13 @@ class TurnContext:
     event_message_id: Optional[str] = None
     # Raw inbound platform id (not the event_message_id reply anchor); stamped on the user turn.
     inbound_message_id: Optional[str] = None
+    adaptive_resume_pending: bool = False
+    # Non-consuming inbound modality projection used before AIAgent creation.
+    native_modalities: tuple[str, ...] = ("text",)
+    # Immutable selected-primary policy record for this native turn.
+    adaptive_selection: Optional[dict] = None
+    adaptive_snapshot: Optional[dict] = None
+    adaptive_disable_fallback: bool = False
     moa_config: Optional[dict] = None
     persist_user_message: Optional[Any] = None
     persist_user_timestamp: Optional[float] = None

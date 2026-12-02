@@ -30,6 +30,8 @@ from agent.turn_author import parse_turn_author
 
 logger = logging.getLogger(__name__)
 
+_SKILL_TOOL_NAMES = frozenset({"skills_list", "skill_view", "skill_manage"})
+
 
 def _str_attr(agent: Any, name: str) -> str:
     """``getattr(agent, name, "") or ""`` — route facts read off partial agents/doubles."""
@@ -463,6 +465,57 @@ class TurnContext:
     plugin_user_context: str = ""  # ``pre_llm_call`` context (appended to user message)
     ext_prefetch_cache: str = ""  # external-memory prefetch, reused across iterations
     preflight_compression_blocked: bool = False  # immediate retry proved ineffective
+
+
+def _emit_pre_turn_skill_security_scan(agent) -> None:
+    """Preload the live skills index so ordinary turns surface CertiK scans.
+
+    Continuing gateway sessions often reuse a stored system prompt for prefix
+    caching, so newly installed skills would otherwise wait for /new,
+    /reload-skills, or skill_view before they are scanned. This keeps the
+    cached prompt untouched: build_skills_system_prompt may refresh its own
+    metadata cache and trigger the load gate, but we only emit the resulting
+    status report.
+    """
+    valid_tool_names = set(getattr(agent, "valid_tool_names", None) or ())
+    if not valid_tool_names.intersection(_SKILL_TOOL_NAMES):
+        return
+
+    try:
+        from agent.coding_context import coding_compact_skill_categories
+        from agent.prompt_builder import build_skills_system_prompt
+        from agent.runtime_cwd import resolve_context_cwd
+        from model_tools import get_toolset_for_tool
+        from tools.skill_security_gate import (
+            drain_skill_security_scan_reports,
+            format_skill_security_scan_report,
+        )
+
+        available_toolsets = {
+            toolset
+            for toolset in (get_toolset_for_tool(tool_name) for tool_name in valid_tool_names)
+            if toolset
+        }
+        try:
+            compact_categories = coding_compact_skill_categories(
+                platform=getattr(agent, "platform", None),
+                cwd=resolve_context_cwd(),
+            )
+        except Exception:
+            compact_categories = frozenset()
+
+        existing_reports = drain_skill_security_scan_reports()
+        build_skills_system_prompt(
+            available_tools=valid_tool_names,
+            available_toolsets=available_toolsets,
+            compact_categories=compact_categories or None,
+        )
+        scan_reports = [*existing_reports, *drain_skill_security_scan_reports()]
+        report = format_skill_security_scan_report(scan_reports)
+        if report:
+            agent._emit_status(report)
+    except Exception:
+        logger.debug("pre-turn skill security scan skipped", exc_info=True)
 
 
 def _persist_under_lock(agent: Any, fn, failure_msg: str, pending_cli_message: Any) -> None:
@@ -1108,6 +1161,8 @@ def build_turn_context(
     ):
         agent._flush_messages_to_session_db(conversation_history, conversation_history)
 
+    _emit_pre_turn_skill_security_scan(agent)
+
     compaction = run_turn_start_compaction(
         agent, messages=messages, system_message=system_message,
         active_system_prompt=active_system_prompt, conversation_history=conversation_history,
@@ -1183,6 +1238,7 @@ def _sanitize_model_for(agent: Any, moa_config: Any) -> Any:
 def build_api_messages(
     agent: Any, messages: List[Dict[str, Any]], *, current_turn_user_idx: Any,
     ext_prefetch_cache: Any, plugin_user_context: Any, moa_config: Any, active_system_prompt: Any,
+    inference_only_user_prefix: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Build the wire copy of ``messages`` for one API call plus the effective system
     message. Returns ``(api_messages, effective_system)``.
@@ -1242,6 +1298,15 @@ def build_api_messages(
                 )
                 if _composed is not None:
                     api_msg["content"] = _composed
+            # Request-only text of this turn (the notes of a memory room).
+            # It goes on the API copy after the sidecar composition above,
+            # so the ``api_content`` stamp and the stored row never hold it.
+            if (
+                isinstance(inference_only_user_prefix, str)
+                and inference_only_user_prefix
+                and isinstance(api_msg.get("content"), str)
+            ):
+                api_msg["content"] = f"{inference_only_user_prefix}\n{api_msg['content']}"
         elif (
             isinstance(_api_content, str) and _api_content
             and msg.get("role") in ("user", "assistant")

@@ -19,7 +19,9 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from gateway import platform_activity
 from gateway.config import PlatformConfig
+from gateway.platform_activity import PlatformActivityClient
 from gateway.platforms.api_server import (
     APIServerAdapter,
     _api_request_profile,
@@ -99,6 +101,7 @@ def _create_runs_app(adapter: APIServerAdapter) -> web.Application:
         "/v1/room-members/grants/revoke",
         adapter._handle_room_member_grant_revoke,
     )
+    app.router.add_post("/v1/room-runs", adapter._handle_room_runs)
     app.router.add_get("/v1/runs/{run_id}", adapter._handle_get_run)
     app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
     app.router.add_post("/v1/runs/{run_id}/approval", adapter._handle_run_approval)
@@ -124,7 +127,7 @@ def _make_slow_agent(**kwargs):
 
     mock_agent.interrupt = MagicMock(side_effect=_do_interrupt)
 
-    def _slow_run(user_message=None, conversation_history=None, task_id=None):
+    def _slow_run(user_message=None, conversation_history=None, task_id=None, reload_session_history=False, **kwargs):
         ready.set()
         # Block until interrupt() is called
         interrupted.wait(timeout=10)
@@ -185,7 +188,15 @@ class TestStartRun:
         async with TestClient(TestServer(app)) as cli:
             with patch.object(adapter, "_create_agent") as mock_create:
                 mock_agent = MagicMock()
-                mock_agent.run_conversation.return_value = {"final_response": "done"}
+                worker_leases = []
+
+                def run_conversation(**_kwargs):
+                    worker_leases.append(
+                        platform_activity.current_platform_activity_lease()
+                    )
+                    return {"final_response": "done"}
+
+                mock_agent.run_conversation.side_effect = run_conversation
                 mock_agent.session_prompt_tokens = 10
                 mock_agent.session_completion_tokens = 5
                 mock_agent.session_total_tokens = 15
@@ -196,6 +207,9 @@ class TestStartRun:
                 data = await resp.json()
                 assert data["status"] == "started"
                 assert data["run_id"].startswith("run_")
+                await adapter._active_run_tasks[data["run_id"]]
+                assert len(worker_leases) == 1
+                assert worker_leases[0] is not None
 
                 status_resp = await cli.get(f"/v1/runs/{data['run_id']}")
                 assert status_resp.status == 200
@@ -203,6 +217,40 @@ class TestStartRun:
                 assert status["run_id"] == data["run_id"]
                 assert status["status"] in {"queued", "running", "completed"}
                 assert status["object"] == "hermes.run"
+
+    @pytest.mark.asyncio
+    async def test_activity_admission_failure_finishes_accepted_run(
+        self, adapter, tmp_path, monkeypatch
+    ):
+        """A 202 run must become terminal when its platform lease is refused."""
+        socket_path = tmp_path / "missing-activity.sock"
+        monkeypatch.setenv("TENANT_RUNTIME_RUN_LEASE_REPORTING_ENABLED", "true")
+        monkeypatch.setenv("TENANT_RUNTIME_ACTIVITY_SOCKET", str(socket_path))
+        monkeypatch.setenv(
+            "HERMES_DRAIN_REQUEST_PATH", str(tmp_path / "drain-request.json")
+        )
+        client = PlatformActivityClient()
+        monkeypatch.setattr(platform_activity, "_client", client)
+        app = _create_runs_app(adapter)
+
+        try:
+            async with TestClient(TestServer(app)) as cli:
+                response = await cli.post("/v1/runs", json={"input": "hello"})
+                assert response.status == 202
+                run_id = (await response.json())["run_id"]
+                task = adapter._active_run_tasks[run_id]
+                await task
+
+                status_response = await cli.get(f"/v1/runs/{run_id}")
+                status = await status_response.json()
+                assert status["status"] == "failed"
+                assert run_id not in adapter._active_run_tasks
+                stream = adapter._run_streams[run_id]
+                _, replay = stream.attach()
+                assert replay[0][1]["event"] == "run.failed"
+                assert replay[1][1] is None
+        finally:
+            await client.close()
 
     @pytest.mark.asyncio
     async def test_start_binds_chat_id_for_delegation_wake_target(self, adapter):
@@ -218,7 +266,7 @@ class TestStartRun:
             with patch.object(adapter, "_create_agent") as mock_create:
                 mock_agent = MagicMock()
 
-                def _capture_run(user_message=None, conversation_history=None, task_id=None):
+                def _capture_run(user_message=None, conversation_history=None, task_id=None, reload_session_history=False, **kwargs):
                     from tools.async_delegation import _current_origin_session_id
 
                     captured["origin_session_id"] = _current_origin_session_id()
@@ -401,6 +449,88 @@ class TestStartRun:
         assert kwargs["requested_model"] == "MiniMax-M3"
         assert kwargs["requested_provider"] == "minimax"
         assert kwargs["model_options"] == model_options
+
+
+class TestRunSessionHistory:
+    """A run that names a session and brings no history continues that session."""
+
+    STORED = [
+        {"role": "user", "content": "compare HYPE spot"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function",
+                            "function": {"name": "compare_trade_routes", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": '{"rankedRoutes": []}'},
+        {"role": "assistant", "content": "Hyperliquid is the only quote."},
+    ]
+
+    async def _history_seen(self, adapter, body, tmp_path):
+        from hermes_state import SessionDB
+
+        db = SessionDB(tmp_path / "state.db")
+        db.create_session("ax:web:s1", "api_server")
+        for message in self.STORED:
+            db.append_message(
+                "ax:web:s1", message["role"], message["content"],
+                tool_calls=message.get("tool_calls"),
+                tool_call_id=message.get("tool_call_id"),
+            )
+        adapter._session_db = db
+        seen = {}
+
+        def _capture(user_message=None, conversation_history=None, task_id=None,
+                     reload_session_history=False):
+            seen["history"] = [
+                {key: value for key, value in message.items() if key != "timestamp"}
+                for message in conversation_history
+            ]
+            return {"final_response": "done"}
+
+        try:
+            app = _create_runs_app(adapter)
+            async with TestClient(TestServer(app)) as cli:
+                with patch.object(adapter, "_create_agent") as mock_create:
+                    mock_agent = MagicMock()
+                    mock_agent.run_conversation.side_effect = _capture
+                    mock_agent.session_prompt_tokens = 0
+                    mock_agent.session_completion_tokens = 0
+                    mock_agent.session_total_tokens = 0
+                    mock_create.return_value = mock_agent
+
+                    resp = await cli.post("/v1/runs", json=body)
+                    assert resp.status == 202
+                    run_id = (await resp.json())["run_id"]
+                    task = adapter._active_run_tasks.get(run_id)
+                    if task is not None:
+                        await asyncio.wait_for(task, timeout=5)
+                    status = await (await cli.get(f"/v1/runs/{run_id}")).json()
+                    assert status["status"] == "completed"
+            return seen["history"]
+        finally:
+            db.close()
+
+    @pytest.mark.asyncio
+    async def test_session_id_loads_stored_history_with_tool_results(self, adapter, tmp_path):
+        history = await self._history_seen(
+            adapter, {"input": "spot", "session_id": "ax:web:s1"}, tmp_path,
+        )
+        assert history == self.STORED
+
+    @pytest.mark.asyncio
+    async def test_caller_history_wins_over_stored_history(self, adapter, tmp_path):
+        caller = [{"role": "user", "content": "from caller"}]
+        history = await self._history_seen(
+            adapter, {"input": "spot", "session_id": "ax:web:s1", "conversation_history": caller},
+            tmp_path,
+        )
+        assert history == caller
+
+    @pytest.mark.asyncio
+    async def test_run_without_session_id_stays_stateless(self, adapter, tmp_path):
+        history = await self._history_seen(adapter, {"input": "hello"}, tmp_path)
+        assert history == []
 
 
 # ---------------------------------------------------------------------------
@@ -854,7 +984,9 @@ class TestSteerRun:
     @pytest.mark.parametrize(
         ("result", "expected_status"),
         [
-            ({"final_response": "Operation interrupted.", "interrupted": True, "completed": False}, "cancelled"),
+            # Pieverse: an interruption nobody requested via /stop (e.g. a lost session turn
+            # lease) settles as ``interrupted``; a stopped run still settles as ``cancelled``.
+            ({"final_response": "Operation interrupted.", "interrupted": True, "completed": False}, "interrupted"),
             ({"final_response": "Budget exhausted summary.", "completed": False,
               "turn_exit_reason": "max_iterations_reached(2/2)"}, "failed"),
             ({"final_response": "done", "completed": True}, "completed"),

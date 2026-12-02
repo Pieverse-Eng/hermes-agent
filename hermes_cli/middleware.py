@@ -160,10 +160,12 @@ class _DownstreamExecutionError(Exception):
 
 def _run_execution_chain(kind: str, terminal_call: Callable[[Any], Any], **kwargs: Any) -> Any:
     from hermes_cli.plugins import _delivery_manager
+    from tools.execution_scope import is_public_room_scope
 
     payload_key = "request" if "request" in kwargs else "args"
     manager = _delivery_manager()
-    callbacks = list(manager._middleware.get(kind, []))
+    # A shared room reply runs no plugin execution middleware.
+    callbacks = [] if is_public_room_scope() else list(manager._middleware.get(kind, []))
     if not callbacks:
         return terminal_call(kwargs[payload_key])
 

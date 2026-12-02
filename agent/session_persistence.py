@@ -304,6 +304,10 @@ def _db_flush_failed(agent, e: Exception, batch_rows: List[Dict[str, Any]], adop
     from hermes_state import StateDbCorruptError, StateDbReplacedError, classify_persistence_error, divert_session_transcript_jsonl
     from hermes_state_errors import CompressionSessionClosedError
     agent._last_persistence_error_cause = classify_persistence_error(e)
+    if agent._last_persistence_error_cause == "turn_lease":
+        # Keep this sticky for the turn: a later persist attempt must not turn a rejected
+        # transcript into a successful response (TurnFacadeMixin.run_conversation fails it).
+        agent._session_turn_lease_lost = True
     if isinstance(e, (StateDbReplacedError, StateDbCorruptError)):
         # A replaced/quarantined handle will not take this batch again — keep it on disk.
         try:

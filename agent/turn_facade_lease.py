@@ -160,15 +160,20 @@ class DurableTurnLease:
         return True
 
     def clear_interrupt(self) -> None:
-        """Clear only the interrupt admitted by this lease's refresher/watchdog. Run AFTER join."""
-        message = self.interrupt_message
-        if not message:
-            return
+        """Clear only the interrupt admitted by this lease's refresher/watchdog, or by a compression
+        commit the turn fence rejected (``_session_turn_lease_interrupt_message``). Run AFTER join."""
         agent = self.agent
+        messages = {
+            message for message in (
+                self.interrupt_message, getattr(agent, "_session_turn_lease_interrupt_message", None),
+            ) if message
+        }
+        if not messages:
+            return
         from tools.interrupt import set_interrupt as _set_interrupt
 
         with getattr(agent, "_pending_redirect_lock", None) or nullcontext():
-            if getattr(agent, "_interrupt_message", None) != message:
+            if getattr(agent, "_interrupt_message", None) not in messages:
                 return
             agent._interrupt_requested = False
             agent._interrupt_message = None
@@ -237,28 +242,30 @@ def _durable_session_exists(db, session_id: str) -> bool:
 
 def admit_durable_turn_lease(
     agent, *, session_id: str, relay_turn_id: str, task_context: Dict[str, Any],
-    conversation_history: Optional[List[Dict[str, Any]]],
+    conversation_history: Optional[List[Dict[str, Any]]], reload_session_history: bool = False,
 ) -> TurnLeaseAdmission:
-    """Acquire the session turn lease when the session is durable; build (not start) its threads.
+    """Acquire the session turn lease; build (not start) its threads.
 
-    Mutates ``task_context["session_id"]`` and ``agent.session_id`` when the wait forced a resume-id
-    reload. Returns an ``early_result`` (interrupted / timed out) instead of a lease when admission
-    fails; the caller returns it verbatim."""
+    Mutates ``task_context["session_id"]`` and ``agent.session_id`` when the wait (or a native
+    continuation's ``reload_session_history``) forced a resume-id reload. Returns an ``early_result``
+    (interrupted / timed out) instead of a lease when admission fails; the caller returns it verbatim."""
     db = getattr(agent, "_session_db", None)
     admission = TurnLeaseAdmission(conversation_history=conversation_history)
-    if db is None or not session_id:
+    if db is None or not session_id or getattr(agent, "_persist_disabled", False):
         return admission
-    # A fresh session id has no durable transcript to race over, and callers may supply an
-    # in-memory seed before the row exists — reloading would erase it. Check the concrete type:
+    session_exists = _durable_session_exists(db, session_id)
+    # API callers may share even an absent session ID: admit the first turn under the same lease
+    # as every continuation. A fresh subordinate agent keeps its independent seed semantics (its
+    # in-memory seed precedes the row; reloading would erase it). Check the concrete type:
     # MagicMock-style shims accept any attribute without the protocol.
     if (
-        getattr(agent, "_persist_disabled", False)
-        or not _durable_session_exists(db, session_id)
+        not (session_exists or task_context["platform"] != "subagent")
         or not callable(getattr(type(db), "acquire_session_turn_lease", None))
     ):
         return admission
-    # Row proven to exist — suppress the redundant create attempt.
-    agent._session_db_created = True
+    if session_exists:
+        # Row proven to exist — suppress the redundant create attempt.
+        agent._session_db_created = True
     holder = (
         f"pid={os.getpid()}:turn={relay_turn_id}:platform={task_context['platform'] or 'unknown'}"
     )
@@ -287,10 +294,20 @@ def admit_durable_turn_lease(
     agent._active_session_turn_lease_holder = holder
     agent._active_session_turn_lease_ttl_seconds = LEASE_TTL_SECONDS
     try:
+        if not session_exists:
+            # Another first turn may have created/persisted the session while we waited. An absent
+            # row after admission still needs lazy creation and must retain the caller's seed history.
+            session_exists = db.get_session(session_id) is not None
+            if session_exists:
+                agent._session_db_created = True
         if waited:
             agent._emit_status("Session is free; loading the latest transcript...")
-            # The holder may have compressed/rotated the session while we waited: reload only
-            # AFTER admission; an immediate acquisition skips this (needless prompt-cache miss).
+        # The holder may have compressed/rotated the session while we waited: reload only AFTER
+        # admission; an immediate acquisition skips this (needless prompt-cache miss). A native
+        # session continuation (``reload_session_history``) reloads even without a wait: the
+        # preceding owner may have appended between its history load and this admission.
+        # Otherwise an explicit caller/Responses snapshot stays authoritative.
+        if session_exists and (waited or reload_session_history):
             latest_session_id = db.resolve_resume_session_id(session_id)
             if latest_session_id:
                 agent.session_id = latest_session_id

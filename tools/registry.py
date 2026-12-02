@@ -195,6 +195,8 @@ class ToolEntry:
     # Zero-arg callable whose dict is shallow-merged onto the schema at every get_definitions()
     # — for fields tracking runtime config (delegate_task's description reflects limits).
     dynamic_schema_overrides: Optional[Callable] = None
+    # Tools are sequential barriers unless they explicitly opt in to concurrent execution.
+    parallel_safe: bool = False
 
 
 class _PluginOverridePolicy:
@@ -664,7 +666,7 @@ class ToolRegistry:
         check_fn: Callable = None, requires_env: list = None, is_async: bool = False,
         description: str = "", emoji: str = "", max_result_size_chars: int | float | None = None,
         dynamic_schema_overrides: Callable = None, override: bool = False,
-        scope: Optional[str] = None):
+        scope: Optional[str] = None, parallel_safe: bool = False):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -728,7 +730,8 @@ class ToolRegistry:
                 requires_env=requires_env or [], is_async=is_async,
                 description=description or schema.get("description", ""), emoji=emoji,
                 max_result_size_chars=max_result_size_chars,
-                dynamic_schema_overrides=dynamic_schema_overrides)
+                dynamic_schema_overrides=dynamic_schema_overrides,
+                parallel_safe=bool(parallel_safe))
             # Availability is derived per-tool (_toolset_has_exposable_tools), so this map no
             # longer gates a toolset; it still feeds get_toolset_requirements ->
             # TOOLSET_REQUIREMENTS["check_fn"], which banner.py reads (presence only,
@@ -840,9 +843,23 @@ class ToolRegistry:
         result = []
         check_results: Dict[Callable, bool] = {}
         entries_by_name = {entry.name: entry for entry in self._snapshot_entries()}
+        from tools.execution_scope import (
+            PUBLIC_ROOM_ONLY_TOOLSETS, bound_host_tools, proposal_available_tools,
+            public_room_tool_names,
+        )
+        host_scope = (proposal_available_tools() or frozenset()) | bound_host_tools()
+        room_tools = public_room_tool_names() or frozenset()
         for name in sorted(tool_names):
             entry = entries_by_name.get(name)
             if not entry:
+                continue
+            # Room research tools and the room memory tool have no schema outside
+            # a room that admits them, whichever toolsets the owner enabled.
+            if entry.toolset in PUBLIC_ROOM_ONLY_TOOLSETS and name not in room_tools:
+                continue
+            # Host proxies need an explicit current-Run binding, including
+            # raw catalogues, all/* aliases and messaging plugin discovery.
+            if entry.toolset == "api_host_tools" and name not in host_scope:
                 continue
             if entry.check_fn and not _memo_check(entry.check_fn, check_results):
                 if not quiet:
@@ -888,9 +905,18 @@ class ToolRegistry:
         self, name: str, args: dict, *, scope: Optional[str] = None, **kwargs) -> str | dict:
         """Execute a tool handler by name: async handlers bridged via ``_run_async()``,
         results normalized, every exception returned as ``{"error": ...}``."""
+        from tools.execution_scope import execution_scope_error
+        blocked = execution_scope_error(name)
+        if blocked:
+            return blocked
         entry = self.get_entry(name, scope=scope)
         if not entry:
             return tool_error(f"Unknown tool: {name}")
+        if entry.toolset == "api_host_tools":
+            # Proxy schemas are plugin-owned; execution belongs exclusively to
+            # the authenticated current Run, never to a native fallback handler.
+            from gateway.host_tools import call_current_host_tool
+            return json.dumps(call_current_host_tool(name, args))
         try:
             # Plugin contract (plugins/AGENTS.md): optional context kwargs (task_id, session_id, user_task,
             # parent_agent, ...) are signature-inspected like hook payloads, so a narrow ``handle(args)``
@@ -938,6 +964,10 @@ class ToolRegistry:
 
     def get_toolset_for_tool(self, name: str) -> Optional[str]:
         return self._attr(name, "toolset")
+
+    def is_tool_parallel_safe(self, name: str) -> bool:
+        """Return whether a tool explicitly permits concurrent execution."""
+        return bool(self._attr(name, "parallel_safe"))
 
     def get_emoji(self, name: str, default: str = "⚡") -> str:
         """Return the emoji for a tool, or *default* if unset."""

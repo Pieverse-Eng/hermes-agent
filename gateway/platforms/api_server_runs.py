@@ -8,7 +8,9 @@ import os
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -25,6 +27,7 @@ except ImportError:
 
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+from gateway.platforms.api_server_tool_payloads import safe_tool_value as _safe_tool_value
 
 
 logger = logging.getLogger("gateway.platforms.api_server")
@@ -72,6 +75,87 @@ def _submit_api_worker(loop, fn):
         with _API_WORKER_LOCK:
             _API_WORKER_LIVE -= 1
         raise
+
+
+async def _await_executor_completion(future: "asyncio.Future[Any]", on_cancel: Optional[Callable[[], None]] = None) -> Any:
+    """Preserve worker residency until executor work has actually stopped."""
+    cancelled = False
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # Repeated cancellation must not punch through this wait. Cancelling
+            # an executor Future does not stop its thread, and residency belongs
+            # to that real worker rather than to its request wrapper.
+            first_cancel = not cancelled
+            cancelled = True
+            if first_cancel and on_cancel is not None:
+                try:
+                    on_cancel()
+                except Exception:
+                    logger.exception("Executor cancellation notification failed; preserving worker residency")
+        except Exception:
+            if cancelled:
+                raise asyncio.CancelledError
+            raise
+    if cancelled:
+        # Retrieve a worker exception before preserving the caller's cancellation.
+        try:
+            future.result()
+        except Exception:
+            pass
+        raise asyncio.CancelledError
+    return future.result()
+
+
+_RUN_STREAM_SUBSCRIBER_OVERFLOW = object()
+_RUN_STREAM_WRITE_TIMEOUT = 5.0
+
+
+class _RunStream:
+    """Sequence and retain one run's events while fanning out to SSE clients."""
+
+    BACKLOG_LIMIT = 1000
+    SUBSCRIBER_QUEUE_LIMIT = 256
+
+    def __init__(self) -> None:
+        self.subscribers: set[asyncio.Queue] = set()
+        self.backlog: deque[tuple[int, Optional[Dict[str, Any]]]] = deque(
+            maxlen=self.BACKLOG_LIMIT
+        )
+        self.next_seq = 0
+        self.terminal = False
+
+    def put_nowait(self, event: Optional[Dict[str, Any]]) -> None:
+        if self.terminal:
+            return
+        seq = self.next_seq
+        self.next_seq += 1
+        self.backlog.append((seq, event))
+        if event is None:
+            self.terminal = True
+        for queue in list(self.subscribers):
+            try:
+                queue.put_nowait((seq, event))
+            except asyncio.QueueFull:
+                self.detach(queue)
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait((seq, _RUN_STREAM_SUBSCRIBER_OVERFLOW))
+
+    def attach(
+        self, last_seq: int = -1
+    ) -> tuple[asyncio.Queue, list[tuple[int, Optional[Dict[str, Any]]]]]:
+        replay = [(seq, event) for seq, event in self.backlog if seq > last_seq]
+        # Headroom for events produced while the replay is still being written.
+        queue: asyncio.Queue = asyncio.Queue(maxsize=self.SUBSCRIBER_QUEUE_LIMIT + len(replay))
+        self.subscribers.add(queue)
+        return queue, replay
+
+    def detach(self, queue: asyncio.Queue) -> None:
+        self.subscribers.discard(queue)
+
+
 _ROOM_RETENTION_REQUEST_KEY = (
     RequestKey("hermes.room_run_retention_until", float) if RequestKey is not None
     else "hermes.room_run_retention_until")
@@ -177,6 +261,8 @@ def _initialize_run_state(self, *, store_factory) -> None:
     self._stopping_run_ids: set[str] = set()
     self._shutdown_interrupted_run_ids: set[str] = set()
     self._run_shutdown_requested_at: Optional[float] = None
+    # Pieverse: live host-tool brokers of authenticated runs (run_id -> HostToolBroker).
+    self._run_host_tools: Dict[str, Any] = {}
     (
         self._run_owners, self._run_streams, self._run_streams_created, self._active_run_agents,
         self._active_run_tasks, self._run_statuses, self._run_approval_sessions,
@@ -185,9 +271,16 @@ def _initialize_run_state(self, *, store_factory) -> None:
 
 def _http_routes(self) -> list[tuple[str, str, Any]]:
     return [
-        ("POST", "/v1/runs", self._handle_runs), ("GET", "/v1/runs/{run_id}", self._handle_get_run),
+        ("POST", "/v1/runs", self._handle_runs),
+        ("POST", "/v1/room-runs", self._handle_room_runs),
+        ("GET", "/v1/room-memory/{squad_id}/{seat_id}", self._handle_room_memory_read),
+        ("DELETE", "/v1/room-memory/{squad_id}/{seat_id}", self._handle_room_memory_delete),
+        ("POST", "/v1/runs/lookup", self._handle_run_lookup),
+        ("GET", "/v1/runs/{run_id}", self._handle_get_run),
         ("GET", "/v1/runs/{run_id}/events", self._handle_run_events),
         ("POST", "/v1/runs/{run_id}/approval", self._handle_run_approval),
+        ("POST", "/v1/runs/{run_id}/clarify", self._handle_run_clarify),
+        ("POST", "/v1/runs/{run_id}/host-tools/{call_id}/result", self._handle_host_tool_result),
         ("POST", "/v1/runs/{run_id}/steer", self._handle_steer_run),
         ("POST", "/v1/runs/{run_id}/stop", self._handle_stop_run)]
 
@@ -285,6 +378,12 @@ def _make_run_event_callback(self, run_id: str, loop: "asyncio.AbstractEventLoop
             if event_type == "tool.completed":
                 event_fields["preview"] = _tool_completed_preview(
                     kwargs.get("result"), redact_sensitive_text)
+            if event_type in {"tool.started", "tool.completed"} and kwargs.get("tool_call_id"):
+                # Pieverse: exact native tool identity, sanitized args and (on completion) the
+                # sanitized result, so overlapping same-name calls stay correlated.
+                event_fields.update(tool_call_id=kwargs["tool_call_id"], args=args)
+                if event_type == "tool.completed":
+                    event_fields["result"] = kwargs.get("result")
             _push(_run_event(run_id, event_type, **event_fields))
         elif event_type in {"subagent.start", "subagent.complete"}:
             event = _run_event(run_id, event_type)
@@ -344,30 +443,78 @@ def _owner_alive(owner_pid: int, owner_started: int) -> bool:
         return False
 
 
-def _durable_run_status(self, request: "web.Request", run_id: str) -> Dict[str, Any] | None:
-    """Hydrate a scoped run status and fail stale owners closed."""
+def _local_run_status(self, run_id: str) -> Dict[str, Any] | None:
+    """Return authoritative local state, excluding another worker's snapshot.
+
+    A status hydrated from another worker is only a snapshot: refresh it from storage until
+    terminal so completion and owner death cannot stay cached away."""
     status = self._run_statuses.get(run_id)
-    if status is not None:
-        if run_id in self._run_idempotency_ids:
-            scope = self._run_idempotency_scope(request)
-            self._run_idempotency_store.extend_retention(scope, run_id, _room_retention_until(request))
+    if status is not None and (
+        run_id in self._active_run_tasks
+        or run_id not in self._run_idempotency_ids
+        or status.get("status") in TERMINAL_STATUSES
+    ):
         return status
-    scope = self._run_idempotency_scope(request)
-    record = self._run_idempotency_store.status_for_run(
-        scope, run_id, retention_until=_room_retention_until(request))
+    return None
+
+
+def _load_durable_run_status(self, scope: str, run_id: str, retention_until: float = 0) -> Dict[str, Any] | None:
+    """Read and reconcile storage without accessing event-loop-owned caches."""
+    record = self._run_idempotency_store.status_for_run(scope, run_id, retention_until=retention_until)
     if record is None:
         return None
     status = dict(record["status"])
     if status.get("status") not in TERMINAL_STATUSES and not _owner_alive(
         int(record.get("owner_pid") or 0), int(record.get("owner_started") or 0)):
-        status.update(
-            status="interrupted", error="The gateway restarted before this run settled.",
-            last_event="run.interrupted", updated_at=time.time())
-        self._run_idempotency_store.update_status(run_id, status)
-    self._run_statuses[run_id] = status
-    self._run_idempotency_ids.add(run_id)
-    self._run_owners[run_id] = scope
+        # Re-read under the write lock: an owner that saved its final result before exiting wins.
+        status = self._run_idempotency_store.interrupt_if_unsettled(
+            scope, run_id, "The gateway restarted before this run settled.")
     return status
+
+
+def _cache_durable_run_status(self, scope: str, run_id: str, status: Dict[str, Any] | None) -> Dict[str, Any] | None:
+    owner = self._run_owners.get(run_id)
+    if owner is not None and owner != scope:
+        return None
+    # A local run may have completed while a durable read was in flight.
+    local = _local_run_status(self, run_id)
+    if local is not None:
+        return local
+    if status is not None:
+        self._run_statuses[run_id] = status
+        self._run_owners[run_id] = scope
+        self._run_idempotency_ids.add(run_id)
+    return status
+
+
+def _durable_run_status(self, request: "web.Request", run_id: str) -> Dict[str, Any] | None:
+    """Hydrate a scoped run status and fail stale owners closed."""
+    scope = self._run_idempotency_scope(request)
+    owner = self._run_owners.get(run_id)
+    if owner is not None and owner != scope:
+        return None
+    retention_until = _room_retention_until(request)
+    local = _local_run_status(self, run_id)
+    if local is not None:
+        if run_id in self._run_idempotency_ids:
+            self._run_idempotency_store.extend_retention(scope, run_id, retention_until)
+        return local
+    return _cache_durable_run_status(
+        self, scope, run_id, _load_durable_run_status(self, scope, run_id, retention_until))
+
+
+async def _durable_run_status_async(self, request: "web.Request", run_id: str) -> Dict[str, Any] | None:
+    """``_durable_run_status`` with the storage read (and owner reconciliation) off the event loop."""
+    scope = self._run_idempotency_scope(request)
+    owner = self._run_owners.get(run_id)
+    if owner is not None and owner != scope:
+        return None
+    local = _local_run_status(self, run_id)
+    if local is not None:
+        return local
+    status = await asyncio.to_thread(
+        _load_durable_run_status, self, scope, run_id, _room_retention_until(request))
+    return _cache_durable_run_status(self, scope, run_id, status)
 
 
 def _resolve_conversation_history(
@@ -437,7 +584,7 @@ class _RunLaunch:
 
     owner: Any
     run_id: str
-    queue: "asyncio.Queue[Optional[Dict]]"
+    queue: "_RunStream"
     session_id: str
     gateway_session_key: Optional[str]
     declared_selected: bool
@@ -453,6 +600,14 @@ class _RunLaunch:
     browser_control_principal: Any
     browser_control_transport_family: Any
     turn_author: Optional[Dict[str, Any]] = None  # memory-attribution label only; grants nothing
+    # Pieverse hosted-run bindings, all validated at admission from the request body.
+    idempotency_key: str = ""
+    # A named session continued without caller history reloads it after lease admission.
+    native_session_continuation: bool = False
+    interaction_context: Optional[Dict[str, Any]] = None
+    publication_ack: bool = False
+    host_tool_names: Tuple[str, ...] = ()
+    room_memory_ids: Optional[Tuple[str, str]] = None
 
     @property
     def approval_session_key(self) -> str:
@@ -578,6 +733,57 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     body, room_error = await self._normalize_room_dispatch(request, body)
     if room_error is not None:
         return room_error
+    if not isinstance(body, dict):
+        return _json_error(_openai_error, "Request body must be a JSON object", status=400)
+    # Pieverse hosted bindings, validated before any idempotency lookup or Agent.
+    from gateway.public_room import (
+        PUBLIC_ROOM_PROMPT, room_history_binding, room_memory_binding, validate_room_request)
+    from tools.execution_scope import PUBLIC_ROOM_POLICY
+    try:
+        public_room = validate_room_request(body, authenticated=bool(self._expected_api_key()))
+    except ValueError:
+        return _json_error(_openai_error, "Invalid isolated room request", code="invalid_room_policy", status=400)
+    # The validated, server-owned policy id. It is part of the request body
+    # and therefore of the durable idempotency fingerprint.
+    room_policy = body["room_policy"] if public_room else None
+    if public_room:
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
+        if self._room_moa_requested(body):
+            # Before the Run exists: no Agent and no model request.
+            from gateway.public_room import ROOM_MOA_ERROR
+            return _json_error(_openai_error, ROOM_MOA_ERROR, code="invalid_room_policy", status=400)
+        if not self._room_policy_supported(room_policy):
+            return _json_error(_openai_error, "Room runtime is unsupported", code="invalid_room_policy", status=400)
+    # The squad and the seat of a memory room. The platform names them in
+    # the request body, so they are part of the idempotency fingerprint.
+    # Nothing of the model or of the room input selects a store.
+    room_memory_ids = room_memory_binding(body) if public_room else None
+    # The history grant of this Run, `(grant, path)`, or None: also from the
+    # body only. The fingerprint holds it as a hash; nothing logs it.
+    room_history = room_history_binding(body) if public_room else None
+    from gateway.interactive_messages import InteractionContext, is_proposal_context
+    interaction_context = None
+    if body.get("interaction_context") is not None:
+        try:
+            interaction_context = InteractionContext.model_validate(
+                body["interaction_context"]
+            ).model_dump(exclude_none=True, exclude_defaults=True)
+        except (ValueError, TypeError):
+            return _json_error(
+                _openai_error, "Invalid interaction_context", code="invalid_interaction_context", status=400)
+    publication_ack = body.get("publication_ack", False)
+    if not isinstance(publication_ack, bool) or (publication_ack and not self._expected_api_key()):
+        return _json_error(_openai_error, "Publication acknowledgements require an authenticated Run",
+                           code="publication_ack_unavailable", status=400)
+    host_tool_names = tuple((interaction_context or {}).get("host_tools", ()))
+    if host_tool_names:
+        try:
+            self._validate_host_tools(host_tool_names)
+        except ValueError:
+            return _json_error(_openai_error, "Host tools unavailable for this authenticated Run",
+                               code="host_tools_unavailable", status=400)
     room_dispatch, room_execution_policy = (
         v if isinstance(v, dict) else None for v in (
             (body.get("hosted_room_dispatch"), body.get("_room_execution_policy"))
@@ -633,6 +839,14 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     limited = self._concurrency_limited_response()
     if limited is not None:
         return limited
+    # The id alone was checked above (validate_room_request). The Run writes its turn under this
+    # id whatever the source of its history, also when the request brings its own history: a
+    # session that continues a room session (a fork, a compression child) is refused here, before
+    # any history or Agent. A Run without a room policy never writes into a room session.
+    if not public_room and session_id:
+        room_refusal = await self._room_session_refusal(session_id)
+        if room_refusal is not None:
+            return room_refusal
     run_id = f"run_{uuid.uuid4().hex}"
     self._run_owners[run_id] = self._run_idempotency_scope(request)
     # Same precedence as /v1/responses: body session_id > response chain > X-Hermes-Session-Key
@@ -657,9 +871,34 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     # overwrite ``conversation_history``: a caller-supplied history is authoritative for this
     # turn, never consumes the SessionDB delivery row, and is denied on the same contract.
     session_history_delivery = not previous_response_id and not conversation_history
-    if not conversation_history and selected_session_id and not previous_response_id:
-        conversation_history = await self._conversation_history_for_session(str(selected_session_id))
-    q = self._run_streams[run_id] = asyncio.Queue()
+    # Pieverse: a native continuation (no caller history of any kind, not a room) loads through one
+    # fail-closed path, and the agent reloads the tip again after its session lease is admitted.
+    # An explicit (even empty) caller history stays authoritative.
+    native_session_continuation = bool(
+        not public_room and selected_session_id and not conversation_history and not previous_response_id
+        and "conversation_history" not in body)
+    if native_session_continuation:
+        db = await self._ensure_session_db_async()
+        if db is None:
+            self._run_owners.pop(run_id, None)
+            return _json_error(
+                _openai_error, "Session database unavailable", code="session_db_unavailable", status=503)
+        try:
+            # The named session was checked above. The session that this Run resumes is the tip
+            # of its compression chain: check it too.
+            from gateway.public_room import is_room_session
+            continues_room = await asyncio.to_thread(is_room_session, session_id, db)
+            if not continues_room:
+                conversation_history = await asyncio.to_thread(db.get_messages_as_conversation, session_id)
+        except Exception:
+            logger.exception("Native run history could not be loaded")
+            self._run_owners.pop(run_id, None)
+            return _json_error(
+                _openai_error, "Session history unavailable", code="session_db_unavailable", status=503)
+        if continues_room:
+            self._run_owners.pop(run_id, None)
+            return _json_error(_openai_error, "Invalid isolated room request", code="invalid_room_policy", status=400)
+    q = self._run_streams[run_id] = _RunStream()
     created_at = self._run_streams_created[run_id] = time.time()
     self._run_approval_sessions[run_id] = run_id  # approval session key (see _RunLaunch)
     initial_status = self._set_run_status(
@@ -675,17 +914,32 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
                 self._run_statuses, self._run_owners)
             return _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error)
         self._run_idempotency_ids.add(run_id)
+    # A room never takes the caller's instructions. The Agent's fixed room prompt is its whole
+    # system prompt; v1 also repeats it here. Without instructions an ordinary Run uses the
+    # configured global system prompt, as messaging channels do.
+    ephemeral_system_prompt = (
+        (PUBLIC_ROOM_PROMPT if room_policy == PUBLIC_ROOM_POLICY else None) if public_room else
+        instructions if instructions is not None else self._configured_system_prompt())
     launch = _RunLaunch(
         self, run_id, q, session_id, gateway_session_key, _declared_selected, user_message,
         conversation_history, session_history_delivery,
         agent_kwargs=dict(
-            ephemeral_system_prompt=instructions, session_id=session_id, gateway_session_key=gateway_session_key,
+            ephemeral_system_prompt=ephemeral_system_prompt, session_id=session_id,
+            gateway_session_key=gateway_session_key,
             route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
-            **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
+            **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")},
+            interactive_messages=True, public_room=public_room, room_policy=room_policy,
+            room_history=room_history, host_tool_names=host_tool_names,
+            proposal_only=is_proposal_context(interaction_context),
+            bound_business_tools=(interaction_context or {}).get("version") == 2,
+            tool_disclosure=(interaction_context or {}).get("tool_disclosure") or "full"),
         request_profile=_api_server._api_request_profile.get(),
         browser_control_principal=_api_server._api_request_browser_control_principal.get(),
         browser_control_transport_family=_api_server._api_request_browser_control_transport_family.get(),
-        turn_author=turn_author)
+        turn_author=turn_author, idempotency_key=idempotency_key,
+        native_session_continuation=native_session_continuation,
+        interaction_context=interaction_context, publication_ack=publication_ack,
+        host_tool_names=host_tool_names, room_memory_ids=room_memory_ids)
     self._activate_admitted_request()
     # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
     # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
@@ -725,9 +979,16 @@ def _served_runtime(agent) -> Dict[str, str]:
     return pair
 
 
-def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_server):
-    """Executor-thread body of one run; returns ``(result, usage, served_runtime)``."""
+def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_server,
+                    deliver_current=None, host_broker=None, room_memory=None):
+    """Executor-thread body of one run; returns ``(result, usage, served_runtime)``.
+
+    Pieverse: the turn runs inside its current-conversation delivery, host-tool broker and
+    public-room scopes (contextvars, so they must be entered on this worker thread)."""
     from gateway.session_context import clear_session_vars
+    from gateway.host_tools import host_tool_scope
+    from gateway.interactive_messages import current_message_scope, load_workflow_skill_context
+    from tools.execution_scope import public_room_scope
     from gateway.hosted_room_execution_policy import (
         RoomExecutionPolicy, bind_room_execution_policy, reset_room_execution_policy)
     # No eager slash-worker pre-warm: slash.exec spawns one on demand (its error path already relies on that
@@ -742,7 +1003,14 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
     effective_task_id = session_id or run.run_id
     # (token, reset) pairs unwound in the finally block; bound only once each step succeeds.
     resets: list[tuple[Any, Callable]] = []
-    with self._profile_scope(run.request_profile):
+    agent_kwargs = run.agent_kwargs
+    with self._profile_scope(run.request_profile), current_message_scope(
+        deliver_current, run.interaction_context,
+        available_tools=getattr(agent, "valid_tool_names", None),
+    ), host_tool_scope(host_broker), public_room_scope(
+        bool(agent_kwargs.get("public_room")), policy=agent_kwargs.get("room_policy"),
+        memory=room_memory, history=agent_kwargs.get("room_history"),
+    ):
         try:
             # Contextvars, not process env: concurrent runs must not share identity.
             resets.append((set_current_session_key(run.approval_session_key), reset_current_session_key))
@@ -772,11 +1040,32 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
             # /v1/runs owns its agent lifecycle (no TurnRunner): record process ownership
             # so stop/cancel reaps only the background processes this run created.
             _api_server._publish_turn_process_ownership(agent, effective_task_id)
+            workflow_notes = load_workflow_skill_context(
+                run.interaction_context, getattr(agent, "valid_tool_names", set()), effective_task_id)
+            if workflow_notes:
+                previous_notes = getattr(agent, "_gateway_turn_context_notes", "") or ""
+                agent._gateway_turn_context_notes = "\n\n".join(
+                    note for note in (previous_notes, workflow_notes) if note)
+            turn_kwargs: Dict[str, Any] = {}
+            if room_memory is not None:
+                # The notes of this squad, as data of the user turn of each model request of this
+                # Run. The Agent stores the room input alone: the line of notes enters no session
+                # row, so a clear of the room memory leaves no copy in the history. The system
+                # prompt stays the fixed text.
+                from gateway.room_memory import memory_line
+                turn_kwargs["inference_only_user_prefix"] = memory_line(room_memory)
+            if run.idempotency_key:
+                # Durable native run provenance on the persisted user row.
+                turn_kwargs["persist_user_display_metadata"] = {"api_run": {
+                    "id": run.run_id, "idempotency_key": run.idempotency_key}}
+            if run.native_session_continuation:
+                turn_kwargs["reload_session_history"] = True
             # Passed only when set: a human turn keeps today's call shape.
-            author_kwargs = {"turn_author": run.turn_author} if run.turn_author is not None else {}
+            if run.turn_author is not None:
+                turn_kwargs["turn_author"] = run.turn_author
             r = agent.run_conversation(
                 user_message=run.user_message, conversation_history=run.conversation_history,
-                task_id=effective_task_id, **author_kwargs)
+                task_id=effective_task_id, **turn_kwargs)
         finally:
             # Clear ownership now so a later stop can't reap work this run left running.
             _api_server._clear_turn_process_ownership(agent)
@@ -863,6 +1152,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
     """Drive one admitted run, publish its terminal event/status, release live state."""
     _redact_api_error_text = _api_server._redact_api_error_text
     run_id, loop = run.run_id, asyncio.get_running_loop()
+    q = run.queue
 
     def _text_cb(delta: Optional[str]) -> None:
         if delta is None or run_id not in self._run_streams:
@@ -891,28 +1181,207 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
         with suppress(Exception):
             run.put_event(_run_event(run_id, f"run.{status}", **fields, **extra))
 
+    event_cb = self._make_run_event_callback(run_id, loop)
+    # Exact callbacks own tool lifecycle events. The engine also fires its legacy progress
+    # callback for each call; forwarding both duplicates activity and loses identity when
+    # same-name calls overlap.
+    tool_started_at: Dict[str, float] = {}
+    tool_event_lock = threading.Lock()
+    native_tool_progress = threading.local()
+
+    def _tool_progress(event_type, tool_name=None, preview=None, args=None, **kwargs):
+        if event_type == "tool.completed":
+            # Native emitters report progress then exact completion on the same dispatch
+            # thread. Keep their failure/duration metadata without matching overlapping calls
+            # by tool name globally.
+            native_tool_progress.completed = (
+                tool_name, kwargs.get("result"), kwargs.get("is_error"), kwargs.get("duration"))
+        elif event_type == "tool.started":
+            native_tool_progress.completed = None
+        else:
+            event_cb(event_type, tool_name, preview, args, **kwargs)
+
+    def _tool_start(tool_call_id, function_name, function_args):
+        if not tool_call_id or function_name.startswith("_"):
+            return
+        with tool_event_lock:
+            if tool_call_id in tool_started_at:
+                return
+            tool_started_at[tool_call_id] = time.monotonic()
+        from agent.display import build_tool_preview
+        args = _safe_tool_value(function_args or {})
+        event_cb("tool.started", function_name, build_tool_preview(function_name, args),
+                 args=args, tool_call_id=tool_call_id)
+
+    def _tool_complete(tool_call_id, function_name, function_args, function_result):
+        metadata = getattr(native_tool_progress, "completed", None)
+        native_tool_progress.completed = None
+        if not tool_call_id or function_name.startswith("_"):
+            return
+        with tool_event_lock:
+            started_at = tool_started_at.pop(tool_call_id, None)
+        from agent.display import _detect_tool_failure
+        result_text = function_result if isinstance(function_result, str) else json.dumps(function_result)
+        is_error, _ = _detect_tool_failure(function_name, result_text)
+        duration = time.monotonic() - started_at if started_at is not None else 0.0
+        if metadata is not None and metadata[0] == function_name and metadata[1] == function_result:
+            if isinstance(metadata[2], bool):
+                is_error = metadata[2]
+            if isinstance(metadata[3], (int, float)) and metadata[3] >= 0:
+                duration = metadata[3]
+        event_cb("tool.completed", function_name,
+                 args=_safe_tool_value(function_args or {}),
+                 tool_call_id=tool_call_id, result=_safe_tool_value(function_result),
+                 duration=duration, is_error=is_error)
+
+    from gateway.platform_activity import begin_platform_activity, platform_activity_scope
+    platform_activity_lease = host_broker = room_memory = None
     try:
         # Shutdown landed between admission and the task's first tick: nothing to
         # interrupt yet, and starting a turn now would outlive the gateway.
         if run_id in self._shutdown_interrupted_run_ids:
             _finish("interrupted")
             return
+        # `/v1/runs` owns a separate executor lifecycle and does not call `_run_agent`; acquire
+        # the supervisor's platform lease before it creates its first agent.
+        platform_activity_lease = await begin_platform_activity()
         self._set_run_status(run_id, "running")
         if run_id in self._stopping_run_ids:
             _finish("cancelled")
             return
         with self._profile_scope(run.request_profile):
+            if run.room_memory_ids is not None:
+                from gateway.room_memory import RoomMemory
+                room_memory = RoomMemory(*run.room_memory_ids)
             agent = self._create_agent(
-                stream_delta_callback=_text_cb, tool_progress_callback=self._make_run_event_callback(run_id, loop),
-                interim_assistant_callback=_interim_cb, **run.agent_kwargs)
+                stream_delta_callback=_text_cb, tool_progress_callback=_tool_progress,
+                tool_start_callback=_tool_start, tool_complete_callback=_tool_complete,
+                interim_assistant_callback=_interim_cb, room_memory=room_memory, **run.agent_kwargs)
         self._active_run_agents[run_id] = agent
+
+        def _publish_interactive(event):
+            async def publish():
+                if self._run_streams.get(run_id) is not q or q.terminal or run_id in self._stopping_run_ids:
+                    raise RuntimeError("Current conversation delivery is unavailable")
+                q.put_nowait(event)
+            future = asyncio.run_coroutine_threadsafe(publish(), loop)
+            try:
+                future.result(timeout=10)
+            except Exception:
+                future.cancel()
+                raise RuntimeError("Current conversation delivery is unavailable") from None
+
+        from gateway.host_tools import HostToolBroker
+        from gateway.publication_receipts import PUBLICATION_OPERATION, AcknowledgedPublisher
+        interaction_context = run.interaction_context
+        # Transport capability only. Keep it out of model schemas and the proposal-only
+        # manifest, including child-agent discovery.
+        broker_names = (*run.host_tool_names, PUBLICATION_OPERATION) if run.publication_ack else run.host_tool_names
+        host_broker = HostToolBroker(
+            run_id, broker_names, _publish_interactive,
+            serial_tools=(interaction_context or {}).get("serial_host_tools", ()),
+            recovery_run_id=(interaction_context or {}).get("context_id") if run.host_tool_names else None)
+        self._run_host_tools[run_id] = host_broker
+
+        def _clarify(question, choices=None, multi_select=False):
+            from tools import clarify_gateway
+            if run_id in self._stopping_run_ids:
+                return ""
+            if not isinstance(question, str) or not question.strip() or len(question) > 4096:
+                raise ValueError("Clarification question must contain 1–4096 characters")
+            if choices is not None and (not isinstance(choices, list) or len(choices) > 63 or any(
+                not isinstance(choice, str) or not 1 <= len(choice) <= 256 for choice in choices
+            )):
+                raise ValueError("Clarification supports up to 63 bounded choices")
+            clarify_id = uuid.uuid4().hex
+            clarify_gateway.register(clarify_id, run_id, question, choices, multi_select=multi_select)
+            message = {"text": question}
+            if choices:
+                buttons = [{"text": choice, "callback_data": f"cl:{clarify_id}:{index}"}
+                           for index, choice in enumerate(choices)]
+                message["reply_markup"] = {"inline_keyboard": [
+                    buttons[index:index + 8] for index in range(0, len(buttons), 8)
+                ] + [[{"text": "Type an answer", "callback_data": f"cl:{clarify_id}:other"}]]}
+            if run_id in self._stopping_run_ids:
+                clarify_gateway.clear_session(run_id)
+                return ""
+            try:
+                _publish_interactive({
+                    "event": "message.interactive", "run_id": run_id,
+                    "timestamp": time.time(), "message_id": f"clarify_{clarify_id}",
+                    "message": message, "context": interaction_context,
+                    "clarify_id": clarify_id, "multi_select": bool(multi_select),
+                })
+            except Exception:
+                clarify_gateway.clear_session(run_id)
+                if run_id in self._stopping_run_ids:
+                    return ""
+                raise
+            response = clarify_gateway.wait_for_response(clarify_id, clarify_gateway.get_clarify_timeout())
+            if run_id in self._stopping_run_ids:
+                return ""
+            try:
+                _publish_interactive({
+                    "event": "message.clarify_resolved", "run_id": run_id,
+                    "timestamp": time.time(), "clarify_id": clarify_id,
+                    "reason": "answered" if response else "expired",
+                })
+            except Exception:
+                # A detached UI cannot discard an already accepted answer.
+                logger.debug("Clarification resolution UI delivery unavailable for %s", run_id)
+            if run_id in self._stopping_run_ids:
+                return ""
+            if response is None or response == "":
+                raise RuntimeError("The clarification expired or the run stopped")
+            return response
+
+        agent.clarify_callback = _clarify
+
+        def _deliver_current(message, message_id, context, metadata=None, *, presentation=None):
+            # Only the host-registered presentation subset reaches the visible message; the
+            # opaque `registered` acknowledgement stays in the tool result.
+            shown = ({key: presentation[key] for key in ("coachCard", "callbackScope", "context")
+                      if key in presentation} if presentation is not None else {})
+            _publish_interactive({
+                "event": "message.interactive", "run_id": run_id,
+                "timestamp": time.time(), "message_id": message_id,
+                "message": message,
+                "context": shown.get("context") if presentation is not None else context,
+                **shown,
+                **({"metadata": metadata} if metadata is not None else {}),
+            })
+        deliver_current = (
+            AcknowledgedPublisher(host_broker, _deliver_current) if run.publication_ack else _deliver_current)
         approval_notify = _make_approval_notify(self, run, _api_server=_api_server)
-        result, usage, served_runtime = await _submit_api_worker(
-            loop, lambda: _run_agent_sync(self, run, agent, approval_notify, _api_server=_api_server))
+        with platform_activity_scope(platform_activity_lease):
+            context = copy_context()
+            executor_future = _submit_api_worker(loop, lambda: context.run(
+                _run_agent_sync, self, run, agent, approval_notify, _api_server=_api_server,
+                deliver_current=deliver_current, host_broker=host_broker, room_memory=room_memory))
+        if platform_activity_lease.active:
+            def cancel_interaction():
+                # Shutdown cancels background tasks without calling /stop. Release the wait
+                # before awaiting the real worker's residency.
+                self._stopping_run_ids.add(run_id)
+                host_broker.close()
+                from tools.clarify_gateway import clear_session
+                clear_session(run_id)
+                _unregister_approval_notify(run.approval_session_key)
+                with suppress(Exception):
+                    _api_server.request_hard_interrupt(agent, "API background task cancelled")
+            result, usage, served_runtime = await _await_executor_completion(executor_future, cancel_interaction)
+        else:
+            result, usage, served_runtime = await executor_future
         if not isinstance(result, dict):
             result = {}
         status, fields = terminal_run_status(result)
-        if status == "cancelled":
+        if status == "cancelled" and run_id not in self._stopping_run_ids:
+            # Pieverse: an interruption nobody requested through /stop (e.g. a lost session
+            # turn lease) is reported as interrupted with its reason, not as a user cancel.
+            reason = _redact_api_error_text(
+                result.get("interrupt_message") or result.get("error") or "Agent run interrupted")
+            _finish("interrupted", {**fields, "usage": usage}, error=reason)
+        elif status == "cancelled":
             _finish("cancelled", fields)
         elif result.get("failed"):
             # Non-retryable client errors (401/400) return failed=True rather than raising.
@@ -937,12 +1406,23 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
         logger.exception("[api_server] run %s failed", run_id)
         _finish("failed", error=_redact_api_error_text(exc))
     finally:
+        if host_broker is not None:
+            host_broker.close()
+        self._run_host_tools.pop(run_id, None)
         # On cancellation (/stop) the executor thread may still block on an approval
         # Event; unregistering releases it. Idempotent on normal completion.
         _unregister_approval_notify(run.approval_session_key)
         with suppress(Exception):
+            from tools.clarify_gateway import clear_session
+            clear_session(run_id)
+        with suppress(Exception):
             run.put_event(None)  # sentinel: close the SSE stream
         _retire_live_run(self, run_id)
+        if platform_activity_lease is not None:
+            try:
+                await platform_activity_lease.finish()
+            except Exception as exc:
+                logger.warning("Failed to finish platform run activity lease: %s", exc)
 
 
 def _unregister_approval_notify(approval_session_key: Optional[str]) -> None:
@@ -998,13 +1478,60 @@ def _load_owned_run(self, request, *, _api_server, permission: Optional[str], ac
 
 async def _handle_get_run(self, request: "web.Request", *, _api_server) -> "web.Response":
     """GET /v1/runs/{run_id} — return pollable run status for external UIs."""
-    _, status, _, _, err = _load_owned_run(
+    run_id, status, _, _, err = _load_owned_run(
         self, request, _api_server=_api_server, permission="status", active_fallback=True)
-    return err or web.json_response(status)
+    if err is not None:
+        return err
+    # Pieverse: expose only this run's exact pending question for POST .../clarify.
+    from tools.clarify_gateway import get_pending_for_session
+    pending = get_pending_for_session(run_id, include_choice_prompts=True)
+    return web.json_response({**status, "pending_clarify_id":
+        pending.clarify_id if pending is not None and not pending.event.is_set() else None})
+
+
+async def _handle_run_lookup(self, request: "web.Request", *, _api_server) -> "web.Response":
+    """POST /v1/runs/lookup — recover a native run ID under the same profile/bearer scope as
+    submit. Content-free and read-only: it never resubmits input or extends retention."""
+    _openai_error = _api_server._openai_error
+    auth_err = self._check_auth(request)
+    if auth_err:
+        return auth_err
+    body, err = await self._read_json_body(request)
+    if err:
+        return err
+    key = body.get("idempotency_key")
+    if (set(body) != {"idempotency_key"} or not isinstance(key, str)
+            or not key or len(key) > 255
+            or any(ord(ch) < 33 or ord(ch) > 126 for ch in key)):
+        return _json_error(_openai_error, "Invalid idempotency key", code="invalid_idempotency_key", status=400)
+    run_id = await asyncio.to_thread(
+        self._run_idempotency_store.run_for_key, self._run_idempotency_scope(request), key)
+    status = await _durable_run_status_async(self, request, run_id) if run_id else None
+    if status is None:
+        return _json_error(_openai_error, "Run not found", code="run_not_found", status=404)
+    # Content-free recovery: do not expose a saved input/output/fingerprint.
+    return web.json_response({"run_id": run_id, "status": status["status"]})
+
+
+async def _handle_room_runs(self, request: "web.Request", *, _api_server) -> "web.Response":
+    """POST /v1/room-runs — a dedicated route makes an older/mixed-version pod refuse before inference."""
+    from tools.execution_scope import PUBLIC_ROOM_POLICIES
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    policy = body.get("room_policy") if isinstance(body, dict) else None
+    if not isinstance(policy, str) or policy not in PUBLIC_ROOM_POLICIES:
+        return _json_error(_api_server._openai_error, "Isolated room policy required",
+                           code="invalid_room_policy", status=400)
+    return await self._handle_runs(request)
 
 
 async def _handle_run_events(self, request: "web.Request", *, _api_server) -> "web.StreamResponse":
-    """GET /v1/runs/{run_id}/events — stream structured agent lifecycle events."""
+    """GET /v1/runs/{run_id}/events — stream structured agent lifecycle events.
+
+    Pieverse: events carry a ``seq`` (also the SSE ``id``); ``Last-Event-ID`` (or ``last_seq``)
+    resumes the bounded in-process backlog, and a detaching subscriber leaves it for the next."""
     auth_err = self._check_auth(request)
     if auth_err:
         return auth_err
@@ -1012,39 +1539,105 @@ async def _handle_run_events(self, request: "web.Request", *, _api_server) -> "w
     if not self._request_owns_run(request, run_id):
         return _run_not_found(_api_server._openai_error, run_id)
     # Allow subscribing slightly before the run is registered (race window).
-    # Confirm the force-kill actually reaped the process before we clear its PID file / scoped locks.
-    # SIGKILL can fail to take (e.g. an uninterruptible-sleep or zombie-reaping parent), and if we blindly
-    # clear the metadata and start a fresh instance we end up with two live gateways fighting over the same
-    # token — the duplicate-gateway failure in #19471.
     for _ in range(20):
         if run_id in self._run_streams:
             break
         await asyncio.sleep(0.05)
     else:
         return _run_not_found(_api_server._openai_error, run_id)
-    q = self._run_streams[run_id]
+    stream = self._run_streams[run_id]
+    raw_last_seq = request.headers.get("Last-Event-ID") or request.query.get("last_seq")
+    try:
+        last_seq = max(-1, int(str(raw_last_seq).strip())) if raw_last_seq is not None else -1
+    except (TypeError, ValueError):
+        last_seq = -1
+    q, replay = stream.attach(last_seq)
     self._run_stream_subscribers.add(run_id)
     response = web.StreamResponse(status=200, headers={
         "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-    await response.prepare(request)
+
+    async def _write(data: bytes) -> None:
+        try:
+            async with asyncio.timeout(_RUN_STREAM_WRITE_TIMEOUT):
+                await response.write(data)
+        except TimeoutError:
+            with suppress(Exception):
+                response.force_close()
+            raise
+
+    async def _write_event(seq: int, event: Dict[str, Any]) -> None:
+        payload = dict(event)
+        payload["seq"] = seq
+        await _write(_api_server._sse_frame(payload, id=seq))
+
+    prepared = False
     try:
+        await response.prepare(request)
+        prepared = True
+        # Flush the response head before waiting on the queue: aiohttp holds the headers until the
+        # first body write, so a subscriber that connects before the run's first event sees no
+        # bytes. A comment frame is ignored by every conforming SSE consumer.
+        await _write(b": open\n\n")
+        if replay and replay[0][0] > last_seq + 1:
+            truncation = {"run_id": run_id, "event": "replay.truncated", "oldest_retained_seq": replay[0][0]}
+            if raw_last_seq is not None:
+                truncation["requested_seq"] = last_seq
+            await _write(_api_server._sse_frame(truncation))
+        for seq, event in replay:
+            if event is None:
+                await _write(b": stream closed\n\n")
+                return response
+            await _write_event(seq, event)
+        if stream.terminal and q.empty():
+            await _write(b": stream closed\n\n")
+            return response
         while True:
             try:
-                event = await asyncio.wait_for(
+                seq, event = await asyncio.wait_for(
                     q.get(), timeout=_api_server.CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS)
             except asyncio.TimeoutError:
-                await response.write(b": keepalive\n\n")
+                await _write(b": keepalive\n\n")
                 continue
-            if event is None:  # run finished
-                await response.write(b": stream closed\n\n")
+            if event is _RUN_STREAM_SUBSCRIBER_OVERFLOW:
+                logger.debug("[api_server] closing slow SSE subscriber for run %s", run_id)
                 break
-            await response.write(_api_server._sse_frame(event))
+            if event is None:  # run finished
+                await _write(b": stream closed\n\n")
+                break
+            await _write_event(seq, event)
     except Exception as exc:
+        if not prepared:
+            raise
         logger.debug("[api_server] SSE stream error for run %s: %s", run_id, exc)
     finally:
-        self._run_stream_subscribers.discard(run_id)
-        _drop_run_transport(self, run_id)
+        stream.detach(q)
+        if not stream.subscribers:
+            self._run_stream_subscribers.discard(run_id)
     return response
+
+
+async def _handle_run_clarify(self, request: "web.Request", *, _api_server) -> "web.Response":
+    """POST /v1/runs/{run_id}/clarify — resolve only this authenticated run's exact pending question."""
+    _openai_error = _api_server._openai_error
+    run_id, status, _, _, err = _load_owned_run(
+        self, request, _api_server=_api_server, permission=None, active_fallback=False)
+    if err is not None:
+        return err
+    try:
+        body = await request.json()
+    except Exception:
+        return _json_error(_openai_error, "Invalid JSON", status=400)
+    if (not isinstance(body, dict) or set(body) != {"clarify_id", "response"}
+            or not isinstance(body.get("response"), str) or not 1 <= len(body["response"].strip()) <= 4096):
+        return _json_error(_openai_error, "Invalid clarification response", status=400)
+    from tools.clarify_gateway import get_pending_for_session, resolve_gateway_clarify
+    entry = get_pending_for_session(run_id, include_choice_prompts=True)
+    if (status.get("status") not in {"running", "waiting_for_approval"} or entry is None
+            or entry.clarify_id != body.get("clarify_id") or entry.event.is_set()):
+        return _json_error(_openai_error, "Question is no longer active", code="clarify_not_active", status=409)
+    if not resolve_gateway_clarify(entry.clarify_id, body["response"]):
+        return _json_error(_openai_error, "Question is no longer active", code="clarify_not_active", status=409)
+    return web.json_response({"resolved": True, "clarify_id": entry.clarify_id})
 
 
 def _mark_run_event(self, run_id: str, name: str, **fields: Any) -> None:
@@ -1157,8 +1750,13 @@ async def _handle_stop_run(self, request: "web.Request", *, _api_server) -> "web
         return _json_error(
             _openai_error, f"Run is not active in this gateway process: {run_id}",
             code="run_not_active", status=409)
+    broker = self._run_host_tools.get(run_id)
+    if broker is not None:
+        broker.close()
     self._set_run_status(run_id, "stopping", last_event="run.stopping")
     self._stopping_run_ids.add(run_id)
+    from tools.clarify_gateway import clear_session
+    clear_session(run_id)
     if agent is not None:
         with suppress(Exception):
             _api_server.request_hard_interrupt(agent, "Stop requested via API")
@@ -1190,6 +1788,6 @@ def _sweep_orphaned_runs_once(self, now: Optional[float] = None) -> None:
             _unregister_approval_notify(self._run_approval_sessions.get(run_id))
             _retire_live_run(self, run_id)
     for run_id, status in list(self._run_statuses.items()):
-        if (status.get("status") in {"completed", "failed", "cancelled"}
+        if (status.get("status") in TERMINAL_STATUSES
                 and now - float(status.get("updated_at", 0) or 0) > self._RUN_STATUS_TTL):
             _forget_run(self, run_id, self._run_statuses, self._run_idempotency_ids)

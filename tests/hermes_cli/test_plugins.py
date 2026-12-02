@@ -2081,6 +2081,60 @@ class TestThreadToolWhitelist:
 class TestPluginContext:
     """Tests for the PluginContext facade."""
 
+    def test_register_tool_forwards_parallel_safety(self):
+        from tools.registry import registry
+
+        tool_name = "plugin_parallel_reader"
+        context = PluginContext(
+            manifest=PluginManifest(name="parallel_plugin", source="user"),
+            manager=PluginManager(),
+        )
+        context.register_tool(
+            name=tool_name,
+            toolset="parallel-plugin",
+            schema={
+                "name": tool_name,
+                "description": "Test parallel plugin tool",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            handler=lambda args, **kwargs: "ok",
+            parallel_safe=True,
+        )
+        try:
+            assert registry.is_tool_parallel_safe(tool_name) is True
+        finally:
+            registry.deregister(tool_name)
+
+    def test_register_tool_preserves_positional_override_argument(self):
+        context = PluginContext(
+            manifest=PluginManifest(name="override_plugin", source="user"),
+            manager=PluginManager(),
+        )
+        schema = {
+            "name": "positional_override",
+            "description": "Test positional override compatibility",
+            "parameters": {"type": "object", "properties": {}},
+        }
+
+        with (
+            patch.object(context, "_tool_override_allowed", return_value=True),
+            patch("tools.registry.registry.register") as register,
+        ):
+            context.register_tool(
+                "positional_override",
+                "override-plugin",
+                schema,
+                lambda args, **kwargs: "ok",
+                None,
+                None,
+                False,
+                "",
+                "",
+                True,
+            )
+
+        assert register.call_args.kwargs["override"] is True
+        assert register.call_args.kwargs["parallel_safe"] is False
 
     def test_register_tool_override_blocked_without_operator_opt_in(self, tmp_path, monkeypatch):
         """override=True must be rejected when the operator hasn't opted in.
@@ -2362,6 +2416,22 @@ class TestPluginCommands:
 
         assert mgr._plugin_commands["lcm"]["argument_mode"] == "text"
         assert mgr._plugin_commands["ping"]["argument_mode"] is None
+
+    def test_register_command_with_platform_scope(self):
+        """platforms limits native gateway command menu registration."""
+        mgr = PluginManager()
+        manifest = PluginManifest(name="test-plugin", source="user")
+        ctx = PluginContext(manifest, mgr)
+
+        ctx.register_command(
+            "metricas",
+            lambda a: a,
+            description="Metrics dashboard",
+            platforms=("telegram", "line"),
+        )
+
+        entry = mgr._plugin_commands["metricas"]
+        assert entry["platforms"] == ("line", "telegram")
 
 
     def test_get_plugin_context_engine_discovers_plugins_lazily(self, tmp_path, monkeypatch):

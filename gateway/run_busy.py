@@ -19,6 +19,7 @@ from agent.session_activity import format_iteration_progress
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platform_activity import platform_to_thread
 from gateway.session import SessionSource
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -317,7 +318,7 @@ class GatewayBusySessionMixin:
             return True
 
         try:
-            session_id = await asyncio.to_thread(
+            session_id = await platform_to_thread(
                 self._lookup_session_id_under_store_lock, session_store, session_key
             )
         except (AttributeError, TypeError):
@@ -329,7 +330,7 @@ class GatewayBusySessionMixin:
             return False
         raw_db = getattr(session_db, "_db", session_db)
         try:
-            holder = await asyncio.to_thread(raw_db.get_compression_lock_holder, str(session_id))
+            holder = await platform_to_thread(raw_db.get_compression_lock_holder, str(session_id))
             # Production returns Optional[str]. Reject non-strings so a MagicMock auto-attr (or any
             # unexpected truthy) cannot look like a held lock and skip hygiene.
             # See #96953.

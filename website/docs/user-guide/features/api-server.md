@@ -14,6 +14,17 @@ Your agent handles requests with its full toolset (terminal, file operations, we
 Hermes itself needs a configured provider and tool backends for the API server to be useful. A [Nous Portal](./tool-gateway.md) subscription handles both — 300+ models plus web/image/TTS/browser via the Tool Gateway. Run `hermes setup --portal` once before starting the API server and frontends like Open WebUI or LobeChat get a fully tool-equipped backend.
 :::
 
+## Recovering a lost run acknowledgement
+
+`POST /v1/runs/lookup` accepts `{"idempotency_key":"<the original key>"}`
+with the same bearer credential and optional profile URL prefix used for run
+submission. It returns only `run_id` and `status`, without resubmitting a
+message or extending retention. The mapping survives a gateway restart in the
+existing durable run store. An unknown, expired or differently scoped key
+returns 404; missing authentication returns 401. The capabilities response
+advertises `features.runs_idempotency_lookup` when available.
+
+
 ## Quick Start
 
 ### 1. Enable the API server
@@ -508,6 +519,19 @@ JSON-encoded), passed through forced secret redaction and then truncated to 500 
 client can tell an approval refusal (`BLOCKED: ...`) from an ordinary failure without receiving
 the unbounded tool payload.
 
+`tool.started` and `tool.completed` also carry the native `tool_call_id` when the
+engine reports one, so calls to the same tool that overlap stay correlated. Both
+then carry `args`; completion also carries `result`. Arguments and results pass
+forced secret redaction before entering the stream. The public identity fields
+`market_key` / `marketKey` and `public_key` / `publicKey` remain visible; private
+keys and credential values are redacted.
+
+Every event carries a `seq` (also sent as the SSE `id`). Use `Last-Event-ID` (or
+`?last_seq=`) to resume the retained event stream without creating a new run; a
+`replay.truncated` event says when older events are no longer retained. Run
+status and submission idempotency are durable; the bounded SSE event buffer is
+retained only in the current gateway process.
+
 When the agent delegates work to background subagents, the stream also carries
 `subagent.start` and `subagent.complete` lifecycle events, so clients can
 observe delegation outcomes — including timeouts and failures — instead of the
@@ -617,6 +641,8 @@ External UIs can manage Hermes sessions over REST without standing up the dashbo
 | `POST` | `/api/sessions/{id}/chat/stream` | SSE wrapper over a single turn — emits `assistant.delta`, `assistant.commentary` (mid-turn commentary: `message_id`, `text`, `already_streamed`; never folded into `assistant.completed`), `tool.started`, `tool.completed`, then a terminal `run.completed` / `run.failed` / `run.cancelled` event that matches how the turn ended (see [Terminal run status](../../developer-guide/programmatic-integration.md#terminal-run-status)) |
 
 `/v1/capabilities` advertises the full surface via `session_*` feature flags and `endpoints.session_*` entries so external UIs can detect support and fall back safely. Inline images are supported in `chat` and `chat/stream` payloads (multimodal-aware path).
+
+Persisted API conversations, including `/v1/runs`, are named by the agent's automatic session-title generator under the request's own profile and honor `auxiliary.title_generation.enabled`. Read the title through `GET /api/sessions/{id}`; the model-generated title may arrive after the reply completes, and existing or concurrently edited titles take precedence.
 
 ```bash
 # fork a session and run one turn

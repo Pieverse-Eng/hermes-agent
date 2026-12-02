@@ -1,6 +1,7 @@
 """Tests for agent/skill_commands.py — skill slash command scanning and platform filtering."""
 
 import os
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -11,6 +12,7 @@ from agent.skill_commands import (
     build_skill_invocation_message,
     resolve_skill_command_key,
     scan_skill_commands,
+    unregister_skill_commands_for_security,
 )
 
 
@@ -37,8 +39,39 @@ description: Description for {name}.
     return skill_dir
 
 
-class TestScanSkillCommands:
+@pytest.fixture(autouse=True)
+def _allow_certik_skill_view(monkeypatch):
+    """Slash-command tests exercise invocation wrapping, not CertiK decisions."""
 
+    def _allow(_skill_dir, _name, *, archive=None):
+        return SimpleNamespace(allowed=True, reason="verified in test", archive=archive)
+
+    monkeypatch.setattr(skills_tool_module, "_skill_security_allows_view", _allow)
+
+
+class TestScanSkillCommands:
+    def test_user_invocable_false_gets_no_slash_command(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "helper", frontmatter_extra="user-invocable: false\n")
+            _make_skill(
+                tmp_path, "model-hidden", frontmatter_extra="disable-model-invocation: true\n"
+            )
+            result = scan_skill_commands()
+
+        assert "/helper" not in result
+        # Hidden from the model only: the user can still invoke it.
+        assert "/model-hidden" in result
+
+    def test_unregister_security_rejected_skill_removes_slash_command(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "blocked-skill")
+            scan_skill_commands()
+            removed = unregister_skill_commands_for_security(["blocked-skill"])
+            message = build_skill_invocation_message("/blocked-skill")
+
+        assert [item["name"] for item in removed] == ["blocked-skill"]
+        assert removed[0]["command"] == "/blocked-skill"
+        assert message is None
 
     def test_loads_skill_invocation_from_symlinked_skill_dir(self, tmp_path):
         """Slash commands should load skills symlinked under the local skills dir."""

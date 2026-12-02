@@ -80,6 +80,9 @@ _CAPABILITY_ENDPOINTS = (
     ("models", ("GET", "/v1/models")), ("model_options", ("GET", "/api/model/options")),
     ("chat_completions", ("POST", "/v1/chat/completions")),
     ("responses", ("POST", "/v1/responses")), ("runs", ("POST", "/v1/runs")),
+    ("room_runs", ("POST", "/v1/room-runs")),
+    ("room_memory", ("GET", "/v1/room-memory/{squad_id}/{seat_id}")),
+    ("room_memory_delete", ("DELETE", "/v1/room-memory/{squad_id}/{seat_id}")),
     ("run_status", ("GET", "/v1/runs/{run_id}")),
     ("run_events", ("GET", "/v1/runs/{run_id}/events")),
     ("run_approval", ("POST", "/v1/runs/{run_id}/approval")),
@@ -143,6 +146,7 @@ from gateway.platforms.base import (
     MEDIA_TAG_CLEANUP_RE, BasePlatformAdapter, SendResult, _terminal_sentinel_start, is_network_accessible,
     validate_media_delivery_path)
 from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
+from gateway.platforms.api_server_tool_payloads import safe_tool_value as _safe_tool_value
 from agent.redact import redact_sensitive_text
 from agent.interrupt_compat import request_hard_interrupt
 from gateway.readiness import collect_runtime_readiness
@@ -158,8 +162,28 @@ from gateway.platforms._shared import coerce_port as _coerce_port
 from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret
 from gateway.platforms.tcp_site import start_tcp_site
 
+# Platform-managed runtime files the hosted control plane may write
+# (POST /internal/platform/runtime-sync); never a caller-selected path.
+PLATFORM_RUNTIME_SYNC_FILES = frozenset({
+    "config.yaml",
+    ".env",
+    "SOUL.md",
+    "platform-builtin-skills.env",
+    "merchant.env",
+})
+
 
 logger = logging.getLogger(__name__)
+
+
+def _api_server_compatible_model(model: Any) -> Any:
+    """Keep AX/Web Chat on its existing paid selector for adaptive config."""
+    if isinstance(model, str) and model.strip().lower() in {
+        "auto/adaptive",
+        "pieverse/auto/adaptive",
+    }:
+        return "auto/paid"
+    return model
 
 
 def _browser_controller_ws_sender(ws, loop, *, wait_timeout: float = 10.0):
@@ -257,10 +281,10 @@ class ThreadSafeAsyncQueue(asyncio.Queue):
         self._loop_ref = asyncio.get_running_loop()
 
 
-def _sse_frame(data: Any, *, event: str = None, ensure_ascii: bool = True) -> bytes:
-    """Encode one SSE frame (``event:`` line if given, then ``data: <json>\n\n``) for every
-    SSE writer. ``ensure_ascii=False`` keeps raw non-ASCII on the wire."""
-    prefix = f"event: {event}\n" if event else ""
+def _sse_frame(data: Any, *, event: str = None, ensure_ascii: bool = True, id: int = None) -> bytes:
+    """Encode one SSE frame (``id:`` / ``event:`` lines if given, then ``data: <json>\n\n``) for
+    every SSE writer. ``ensure_ascii=False`` keeps raw non-ASCII on the wire."""
+    prefix = (f"id: {id}\n" if id is not None else "") + (f"event: {event}\n" if event else "")
     return f"{prefix}data: {json.dumps(data, ensure_ascii=ensure_ascii)}\n\n".encode()
 
 
@@ -1215,6 +1239,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self._response_stores: Dict[str, ResponseStore] = {}
         self._response_store_lock = threading.Lock()
         _api_runs._initialize_run_state(self, store_factory=RunIdempotencyStore)
+        # Pairing stores for control operations before the runner attaches its own (per profile).
+        self._fallback_pairing_stores: Dict[Optional[str], Any] = {}
         self._session_db: Optional[Any] = None  # explicit override (tests/manual wiring)
         self._session_dbs: Dict[str, Any] = {}  # per-profile-home SessionDB cache
         self._session_db_cache_lock = threading.Lock()
@@ -1293,6 +1319,18 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                                     or getattr(runner, "_external_drain_active", False)))
         except Exception:
             return False
+
+    @staticmethod
+    def _configured_system_prompt() -> Optional[str]:
+        """Global ``agent.system_prompt``, as the gateway's messaging channels use it.
+
+        Pieverse: hosted tenants deliver platform rules through this key, and
+        /v1/runs callers that send no ``instructions`` must still receive them.
+        Resolved from the request's profile on every call, like the channels' prompt.
+        """
+        from gateway.run import GatewayRunner
+
+        return GatewayRunner._load_ephemeral_system_prompt() or None
 
     def _draining_response(self) -> Optional["web.Response"]:
         """Return a retryable response while the gateway drains existing work."""
@@ -1607,6 +1645,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("GET", "/health", self._handle_health),
             ("GET", "/health/detailed", self._handle_health_detailed),
             ("GET", "/v1/health", self._handle_health),
+            # Pieverse hosted control plane (bearer-authenticated; closed operations only).
+            ("GET", "/internal/platform/gateway/status", self._handle_internal_gateway_status),
+            ("POST", "/internal/platform/runtime-sync", self._handle_internal_runtime_sync),
+            ("POST", "/internal/platform/pairing/{operation}", self._handle_internal_pairing),
+            ("POST", "/internal/platform/logs/tail", self._handle_internal_logs_tail),
+            ("GET", "/internal/platform/telegram/approved-users", self._handle_internal_telegram_approved_users),
+            ("POST", "/internal/platform/telegram/approved-users", self._handle_internal_telegram_approved_users),
+            ("POST", "/internal/platform/gateway/reload", self._handle_internal_gateway_reload),
+            ("POST", "/internal/platform/skills/reload", self._handle_internal_skills_reload),
+            ("POST", "/internal/platform/gateway/prewarm-session", self._handle_internal_gateway_prewarm_session),
             ("GET", "/v1/models", self._handle_models),
             ("GET", "/api/model/options", self._handle_model_options),
             ("GET", "/v1/capabilities", self._handle_capabilities),
@@ -2205,6 +2253,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 logger.debug(
                     "api_server request selection applied: model=%s provider=%s route_provider=%s request_provider=%s",
                     model, runtime_kwargs.get("provider"), route_provider or "", request_provider or "")
+        # AX/Web Chat constructs agents independently of the native Message App TurnRunner. It
+        # intentionally keeps the existing gateway-owned paid selector rather than duplicating
+        # adaptive classification in Hermes.
+        model = _api_server_compatible_model(model)
         model = self._recover_or_record_model(model, runtime_kwargs, gateway_session_key)
         return model, session_override, request_model, request_provider
 
@@ -2217,7 +2269,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         model_options: Optional[Dict[str, Any]] = None, route: Optional[Dict[str, Any]] = None,
         session_model: Optional[str] = None, confirmed_runtime_lock: bool = False,
         room_dispatch: Optional[Dict[str, Any]] = None,
-        room_execution_policy: Optional[Dict[str, Any]] = None) -> Any:
+        room_execution_policy: Optional[Dict[str, Any]] = None,
+        interactive_messages: bool = False, proposal_only: bool = False,
+        host_tool_names: tuple[str, ...] = (), bound_business_tools: bool = False,
+        tool_disclosure: str = 'full', public_room: bool = False, room_policy: Optional[str] = None,
+        room_memory: Any = None, room_history: Any = None) -> Any:
         """Create an AIAgent from the gateway runtime config + platform toolsets.
         ``gateway_session_key`` persists across transcripts (memory scope), unlike ``session_id``;
         ``route`` / ``session_model`` are mutually exclusive; ``confirmed_runtime_lock`` beats the
@@ -2244,13 +2300,61 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             requested_model=requested_model, requested_provider=requested_provider, route=route,
             session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
             gateway_session_key=gateway_session_key, session_id=session_id)
+        from tools.execution_scope import (
+            PUBLIC_ROOM_HISTORY_POLICIES, PUBLIC_ROOM_HISTORY_TOOL, PUBLIC_ROOM_MAX_ITERATIONS,
+            PUBLIC_ROOM_MEMORY_POLICY, PUBLIC_ROOM_POLICIES, PUBLIC_ROOM_POLICY,
+            PUBLIC_ROOM_TOOL_TOOLSETS,
+        )
+        if room_policy is not None and (not public_room or room_policy not in PUBLIC_ROOM_POLICIES):
+            raise ValueError("Unknown public room policy")
+        # The memory policy runs with the store that its request named, and no
+        # other policy runs with one.
+        if (room_memory is not None) != (room_policy == PUBLIC_ROOM_MEMORY_POLICY):
+            raise ValueError("Room memory belongs to the memory policy only")
+        # A history grant belongs to a research or memory Run that the platform
+        # sent one with; no other Agent gets one.
+        if room_history is not None and (not public_room
+                                         or room_policy not in PUBLIC_ROOM_HISTORY_POLICIES):
+            raise ValueError("Room history belongs to a research or memory room only")
+        if public_room:
+            # A room without a policy id runs the narrowest policy.
+            room_policy = room_policy or PUBLIC_ROOM_POLICY
+            from gateway.public_room import require_room_runtime
+            require_room_runtime(runtime_kwargs.get("api_mode"),
+                                 provider=runtime_kwargs.get("provider"),
+                                 base_url=runtime_kwargs.get("base_url"))
+        if public_room and (proposal_only or host_tool_names or bound_business_tools):
+            raise ValueError("Public room policy cannot bind business tools")
         user_config = _load_gateway_config()
-        enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
+        # Config enables plugin discovery, but host proxies only exist in an
+        # explicitly bound current Run. Ordinary/Live/News retain their tools.
+        enabled_toolsets = sorted(set(_get_platform_tools(user_config, "api_server")) - {"api_host_tools"})
+        if public_room:
+            enabled_toolsets = sorted({PUBLIC_ROOM_TOOL_TOOLSETS[name]
+                                       for name in PUBLIC_ROOM_POLICIES[room_policy]})
+        if interactive_messages and not public_room:
+            enabled_toolsets = sorted(set(enabled_toolsets) | {"api_interactions"})
+
+        owner_tool_names = None
+        if proposal_only:
+            from toolsets import resolve_toolset
+            owner_tool_names = set().union(*(set(resolve_toolset(name)) for name in enabled_toolsets))
+            enabled_toolsets = ["api_proposal_only"] + (["memory"] if "memory" in owner_tool_names else [])
+            if host_tool_names:
+                self._validate_host_tools(host_tool_names)
+                enabled_toolsets.append("api_host_tools")
+
+        if bound_business_tools and host_tool_names:
+            self._validate_host_tools(host_tool_names)
+            enabled_toolsets.append("api_host_tools")
         # Same gate the messaging gateway and TUI apply: ``display.interim_assistant_messages``
         # off means no callback is installed, so mid-turn commentary never leaves the agent.
         if not resolve_display_setting(user_config, "api_server", "interim_assistant_messages", True):
             interim_assistant_callback = None
         max_iterations = _current_max_iterations()
+        if public_room:
+            # Tool output is untrusted: bound the model calls of one room reply.
+            max_iterations = min(max_iterations, PUBLIC_ROOM_MAX_ITERATIONS)
         if room_dispatch is not None:
             from gateway.hosted_room_execution_policy import RoomExecutionPolicy
             policy = RoomExecutionPolicy.from_mapping(room_execution_policy or {})
@@ -2275,15 +2379,54 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "status_callback": status_callback,
             "session_db": self._ensure_session_db(),
             # Same fallback provider chain as Telegram/Discord/Slack.
-            "fallback_model": None if confirmed_runtime_lock else GatewayRunner._load_fallback_model(),
+            "fallback_model": (
+                None if confirmed_runtime_lock or public_room else GatewayRunner._load_fallback_model()),
             "reasoning_config": request_reasoning_config,
             "gateway_session_key": gateway_session_key,
             # The session's provider from the previous request, so its queued recall reaches this turn
             # (#120116); checked back in by the turn's finally.
-            "memory_manager": self._memory_sessions.checkout(session_id)}
+            "memory_manager": self._memory_sessions.checkout(session_id),
+            **({"skip_memory": True, "skip_context_files": True, "load_soul_identity": False}
+               if public_room else {})}
         if request_service_tier is not _REQUEST_OPTION_MISSING:
             agent_kwargs["service_tier"] = request_service_tier
-        agent = AIAgent(**agent_kwargs)
+        from tools.execution_scope import (
+            PROPOSAL_ONLY_TOOL_NAMES, host_tool_scope, proposal_only_scope, public_room_scope)
+        allowed = ((PROPOSAL_ONLY_TOOL_NAMES & (owner_tool_names | {"send_message", "clarify"}))
+                   | set(host_tool_names)) if proposal_only else None
+        with host_tool_scope(host_tool_names if bound_business_tools else (),
+                             compact=bound_business_tools and tool_disclosure == 'compact'), \
+                proposal_only_scope(proposal_only, host_tools=host_tool_names, available_tools=allowed), \
+                public_room_scope(public_room, policy=room_policy, memory=room_memory, history=room_history):
+            agent = AIAgent(**agent_kwargs)
+        if public_room:
+            require_room_runtime(agent.api_mode, provider=agent.provider, base_url=agent.base_url)
+            from model_tools import get_tool_definitions
+            with public_room_scope(True, policy=room_policy, history=room_history):
+                raw_tools = get_tool_definitions(enabled_toolsets=enabled_toolsets, quiet_mode=True,
+                                                 skip_tool_search_assembly=True)
+            # `room_history` only for a Run that holds a grant.
+            room_tools = PUBLIC_ROOM_POLICIES[room_policy] | (
+                {PUBLIC_ROOM_HISTORY_TOOL} if room_history is not None else frozenset())
+            agent.tools = [tool for tool in raw_tools if tool["function"]["name"] in room_tools]
+            agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools}
+            agent._skip_mcp_refresh = True
+        if bound_business_tools:
+            # Native assembly already keeps bound proxies/current delivery eager
+            # and sanitized. Do not append a second unsanitized catalog here.
+            agent._skip_mcp_refresh = True
+        if proposal_only:
+            # The same exact scope was used while constructing the native prompt.
+            # The normal search bridge can defer current-message tools. A restricted
+            # run cannot use that bridge, so expose its bounded raw schemas directly.
+            from model_tools import get_tool_definitions
+            with proposal_only_scope(True, host_tools=host_tool_names, available_tools=allowed):
+                raw_tools = get_tool_definitions(enabled_toolsets=enabled_toolsets, quiet_mode=True, skip_tool_search_assembly=True)
+            agent.tools = [tool for tool in raw_tools if tool["function"]["name"] in allowed]
+            agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools}
+            # This immutable host scope does not admit late MCP discovery. Native
+            # refresh would rebuild broad owner tools and tool-search bridges.
+            agent._skip_mcp_refresh = True
         route_source = (
             "session_model_lock" if confirmed_runtime_lock
             else "session_model_override" if session_override
@@ -2329,6 +2472,681 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # Contract: RFC3339 string | null, never a number (legacy epoch floats exist).
             "updated_at": normalize_updated_at(runtime.get("updated_at")), "pid": os.getpid()})
 
+    # ------------------------------------------------------------------
+    # Internal platform control plane
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _platform_process_marker() -> str:
+        """Return a stable marker for this gateway process instance.
+
+        Platform code historically used ``pid:starttime`` from ``/proc`` via
+        kubectl exec.  Keep the same shape on Linux so callers can detect a
+        real gateway restart without gaining shell access.  Non-Linux hosts
+        fall back to a pid-only marker; these internal routes are primarily for
+        hosted Linux containers.
+        """
+        pid = os.getpid()
+        try:
+            proc_stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            fields = proc_stat.strip().rsplit(") ", 1)[1].split()
+            start_time = fields[19]
+            return f"{pid}:{start_time}"
+        except Exception:
+            return f"{pid}:unknown"
+
+    def _platform_pairing_store(self):
+        """Resolve control operations to the store used by this profile's authz."""
+        runner = getattr(self, "gateway_runner", None)
+        profile = _api_request_profile.get()
+        stores = getattr(runner, "pairing_stores", None)
+        store = (
+            (stores or {}).get(profile)
+            if profile is not None
+            else getattr(runner, "pairing_store", None)
+        )
+        if store is not None:
+            return store
+        from gateway.pairing import PairingStore
+
+        primary = getattr(runner, "pairing_store", None)
+        primary_home = getattr(primary, "home", None)
+        if profile is not None and primary_home is not None:
+            from hermes_cli.profiles import get_profile_dir
+
+            # The profile map is populated after adapter startup. Reuse the
+            # primary store's lock during that window only if its home matches;
+            # request-local profile helpers cannot identify the process owner.
+            if Path(primary_home).resolve() == get_profile_dir(profile).resolve():
+                store = primary
+        # Reuse the lock when no runner store has been attached yet. A named
+        # profile must never fall back to the default profile's grant file.
+        if store is None:
+            if profile not in self._fallback_pairing_stores:
+                self._fallback_pairing_stores[profile] = PairingStore(profile=profile)
+            store = self._fallback_pairing_stores[profile]
+        if profile is not None and runner is not None:
+            if stores is None:
+                stores = runner.pairing_stores = {}
+            stores[profile] = store
+        return store
+
+    @staticmethod
+    def _platform_runtime_target(filename: str) -> tuple[Path, int]:
+        """Resolve a supported platform-managed runtime file target."""
+        name = str(filename or "").strip()
+        if name not in PLATFORM_RUNTIME_SYNC_FILES:
+            raise ValueError(f"Unsupported runtime file: {name!r}")
+
+        from hermes_constants import get_hermes_home
+
+        home = Path(os.environ.get("HERMES_HOME") or get_hermes_home())
+        if name == "config.yaml":
+            managed_dir = Path(
+                os.environ.get("PLATFORM_MANAGED_DIR")
+                or os.environ.get("HERMES_MANAGED_DIR")
+                or str(home / ".platform")
+            )
+            return managed_dir / "config.yaml", 0o644
+        mode = 0o600 if name == ".env" else 0o644
+        return home / name, mode
+
+    @staticmethod
+    def _atomic_write_text(path: Path, content: str, mode: int) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+        try:
+            tmp.write_text(content, encoding="utf-8")
+            os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _runtime_sync_files_from_body(body: Dict[str, Any]) -> Dict[str, Any]:
+        files: Dict[str, Any] = {}
+        raw_files = body.get("files")
+        if isinstance(raw_files, dict):
+            for name, content in raw_files.items():
+                files[str(name)] = content
+
+        aliases = {
+            "configYaml": "config.yaml",
+            "config_yaml": "config.yaml",
+            "config": "config.yaml",
+            "env": ".env",
+            "dotEnv": ".env",
+            "dot_env": ".env",
+            "soul": "SOUL.md",
+            "soulMd": "SOUL.md",
+            "soul_md": "SOUL.md",
+            "platformBuiltinSkillsEnv": "platform-builtin-skills.env",
+            "platform_builtin_skills_env": "platform-builtin-skills.env",
+        }
+        for key, filename in aliases.items():
+            value = body.get(key)
+            if isinstance(value, str):
+                files[filename] = value
+
+        return files
+
+    @staticmethod
+    def _approved_users_from_body(body: Dict[str, Any]) -> list:
+        raw = body.get("users")
+        if raw is None:
+            raw = body.get("userIds")
+        if raw is None:
+            raw = body.get("user_ids")
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list):
+            raise ValueError("users must be a list")
+        return raw
+
+    @staticmethod
+    def _platform_from_body(body: Dict[str, Any], default: str = "telegram") -> Platform:
+        value = str(body.get("platform") or default).strip().lower()
+        if not value:
+            value = default
+        return Platform(value)
+
+    @staticmethod
+    def _string_field(body: Dict[str, Any], *names: str) -> str:
+        for name in names:
+            value = body.get(name)
+            if value is not None:
+                return str(value).strip()
+        return ""
+
+    def _source_from_prewarm_body(self, body: Dict[str, Any]):
+        from gateway.session import SessionSource
+
+        platform = self._platform_from_body(body, "telegram")
+        user_id = self._string_field(body, "userId", "user_id", "user")
+        chat_id = self._string_field(body, "chatId", "chat_id", "chat") or user_id
+        if not chat_id:
+            raise ValueError("chatId or userId is required")
+        return SessionSource(
+            platform=platform,
+            chat_id=chat_id,
+            chat_name=self._string_field(body, "chatName", "chat_name") or None,
+            chat_type=self._string_field(body, "chatType", "chat_type") or "dm",
+            user_id=user_id or None,
+            user_name=self._string_field(body, "userName", "user_name") or None,
+            user_id_alt=self._string_field(body, "userIdAlt", "user_id_alt") or None,
+            thread_id=self._string_field(body, "threadId", "thread_id") or None,
+            parent_chat_id=self._string_field(body, "parentChatId", "parent_chat_id") or None,
+            profile=self._string_field(body, "profile") or None,
+        )
+
+    def _prewarm_gateway_session_sync(
+        self,
+        source: Any,
+        *,
+        session_key_override: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None:
+            raise RuntimeError("gateway runner is not attached")
+
+        from run_agent import AIAgent
+        from gateway.run import (
+            _checkpoint_agent_kwargs,
+            _current_max_iterations,
+            _load_gateway_config,
+        )
+        from hermes_cli.tools_config import _get_platform_tools
+
+        session_store = getattr(runner, "session_store", None)
+        if session_store is not None:
+            session_entry = session_store.get_or_create_session(source)
+            derived_session_key = getattr(session_entry, "session_key", None)
+            derived_session_id = getattr(session_entry, "session_id", None)
+            if session_key_override and session_key_override != derived_session_key:
+                raise ValueError("sessionKey does not match the supplied source")
+            if session_id and derived_session_id and session_id != derived_session_id:
+                raise ValueError("sessionId does not match the supplied source")
+            session_key = session_key_override or derived_session_key
+            session_id = session_id or derived_session_id
+        else:
+            session_key = session_key_override or runner._session_key_for_source(source)
+
+        platform_key = "cli" if source.platform == Platform.LOCAL else source.platform.value
+        if not session_id:
+            return {
+                "sessionKey": session_key,
+                "platform": platform_key,
+                "cacheHit": False,
+                "cached": False,
+                "skipped": True,
+                "reason": "session store unavailable; sessionId is required for safe prewarm",
+            }
+
+        user_config = _load_gateway_config()
+
+        combined_ephemeral = ""
+        try:
+            cfg_channel_prompt = runner._get_system_prompt_for_channel(
+                source.platform,
+                source.chat_id or "",
+                thread_id=getattr(source, "thread_id", None),
+                parent_id=getattr(source, "parent_chat_id", None),
+            )
+            if cfg_channel_prompt:
+                combined_ephemeral = str(cfg_channel_prompt).strip()
+        except Exception:
+            logger.debug("platform prewarm could not resolve channel prompt", exc_info=True)
+
+        model, runtime_kwargs = runner._resolve_session_agent_runtime(
+            source=source,
+            session_key=session_key,
+            user_config=user_config,
+        )
+        enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
+        agent_cfg = user_config.get("agent") or {}
+        disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
+        platforms_gateway_cfg = (user_config.get("gateway") or {}).get("platforms") or {}
+        platform_gateway_cfg = platforms_gateway_cfg.get(platform_key) or {}
+        skip_context_files = bool(platform_gateway_cfg.get("skip_context_files", False))
+        reasoning_config = runner._resolve_session_reasoning_config(
+            source=source,
+            session_key=session_key,
+            model=model,
+        )
+        runner._reasoning_config = reasoning_config
+        runner._service_tier = runner._resolve_session_service_tier(
+            source=source,
+            session_key=session_key,
+        )
+        turn_route = runner._resolve_turn_agent_config("", model, runtime_kwargs)
+        cache_keys = runner._extract_cache_busting_config(user_config)
+        signature = runner._agent_config_signature(
+            turn_route["model"],
+            turn_route["runtime"],
+            enabled_toolsets,
+            combined_ephemeral,
+            cache_keys=cache_keys,
+            user_id=getattr(source, "user_id", None),
+            user_id_alt=getattr(source, "user_id_alt", None),
+            skip_context_files=skip_context_files,
+        )
+        prompt_template_signature = runner._agent_config_signature(
+            turn_route["model"],
+            turn_route["runtime"],
+            enabled_toolsets,
+            "",
+            cache_keys=cache_keys,
+            user_id=getattr(source, "user_id", None),
+            user_id_alt=getattr(source, "user_id_alt", None),
+            skip_context_files=skip_context_files,
+        )
+
+        cache = getattr(runner, "_agent_cache", None)
+        cache_lock = getattr(runner, "_agent_cache_lock", None)
+        if cache is not None and cache_lock is not None:
+            with cache_lock:
+                cached = cache.get(session_key)
+                if cached and len(cached) > 1 and cached[1] == signature:
+                    if hasattr(cache, "move_to_end"):
+                        try:
+                            cache.move_to_end(session_key)
+                        except KeyError:
+                            pass
+                    return {
+                        "sessionKey": session_key,
+                        "sessionId": cached[3] if len(cached) > 3 else session_id,
+                        "platform": platform_key,
+                        "cacheHit": True,
+                        "cached": True,
+                        "model": turn_route["model"],
+                        "toolCount": len(getattr(cached[0], "tools", []) or []),
+                    }
+                if cached:
+                    return {
+                        "sessionKey": session_key,
+                        "sessionId": session_id,
+                        "platform": platform_key,
+                        "cacheHit": False,
+                        "cached": False,
+                        "skipped": True,
+                        "reason": "existing cached agent has a different signature",
+                    }
+
+        current_message_count = None
+        session_db = getattr(runner, "_session_db", None)
+        if session_db is not None and session_id:
+            try:
+                db = getattr(session_db, "_db", session_db)
+                if hasattr(db, "get_session"):
+                    row = db.get_session(session_id)
+                    if row:
+                        current_message_count = row.get("message_count", 0)
+            except Exception:
+                logger.debug("platform prewarm message-count snapshot failed", exc_info=True)
+
+        pr = getattr(runner, "_provider_routing", {}) or {}
+        agent = AIAgent(
+            model=turn_route["model"],
+            **turn_route["runtime"],
+            **_checkpoint_agent_kwargs(user_config),
+            max_iterations=_current_max_iterations(),
+            quiet_mode=True,
+            verbose_logging=False,
+            enabled_toolsets=enabled_toolsets,
+            disabled_toolsets=disabled_toolsets,
+            ephemeral_system_prompt=combined_ephemeral or None,
+            prefill_messages=getattr(runner, "_prefill_messages", None) or None,
+            reasoning_config=reasoning_config,
+            service_tier=getattr(runner, "_service_tier", None),
+            request_overrides=turn_route.get("request_overrides"),
+            providers_allowed=pr.get("only"),
+            providers_ignored=pr.get("ignore"),
+            providers_order=pr.get("order"),
+            provider_sort=pr.get("sort"),
+            provider_require_parameters=pr.get("require_parameters", False),
+            provider_data_collection=pr.get("data_collection"),
+            session_id=session_id,
+            platform=platform_key,
+            user_id=getattr(source, "user_id", None),
+            user_id_alt=getattr(source, "user_id_alt", None),
+            user_name=getattr(source, "user_name", None),
+            chat_id=getattr(source, "chat_id", None),
+            chat_name=getattr(source, "chat_name", None),
+            chat_type=getattr(source, "chat_type", None),
+            thread_id=getattr(source, "thread_id", None),
+            gateway_session_key=session_key,
+            session_db=getattr(getattr(runner, "_session_db", None), "_db", getattr(runner, "_session_db", None)),
+            fallback_model=runner._refresh_fallback_model(),
+            skip_context_files=skip_context_files,
+            load_soul_identity=True,
+        )
+        if getattr(agent, "_cached_system_prompt", None) is None:
+            try:
+                agent._cached_system_prompt = agent._build_system_prompt(None)
+            except Exception:
+                logger.debug("platform prewarm system-prompt build failed", exc_info=True)
+
+        cached = False
+        raced = False
+        if cache is not None and cache_lock is not None:
+            with cache_lock:
+                existing = cache.get(session_key)
+                if existing and len(existing) > 1 and existing[1] == signature:
+                    raced = True
+                    if hasattr(cache, "move_to_end"):
+                        try:
+                            cache.move_to_end(session_key)
+                        except KeyError:
+                            pass
+                elif existing:
+                    raced = True
+                else:
+                    cache_entry = (agent, signature, current_message_count, session_id)
+                    if (
+                        platform_key == "telegram"
+                        and getattr(source, "chat_type", None) == "dm"
+                        and not getattr(source, "thread_id", None)
+                    ):
+                        cache_entry = (
+                            *cache_entry,
+                            {
+                                "platform_prewarm_template": True,
+                                "template_kind": "telegram_dm_threadless",
+                                "prompt_template_signature": prompt_template_signature,
+                            },
+                        )
+                    cache[session_key] = cache_entry
+                    try:
+                        runner._enforce_agent_cache_cap()
+                    except Exception:
+                        logger.debug("platform prewarm cache cap enforcement failed", exc_info=True)
+                    cached = True
+
+        if raced:
+            release = getattr(runner, "_release_evicted_agent_soft", None)
+            if callable(release):
+                try:
+                    release(agent)
+                except Exception:
+                    logger.debug("platform prewarm cleanup of raced agent failed", exc_info=True)
+
+        return {
+            "sessionKey": session_key,
+            "sessionId": session_id,
+            "platform": platform_key,
+            "cacheHit": False,
+            "cached": cached,
+            "skipped": raced and not cached,
+            "reason": "cache filled concurrently" if raced and not cached else None,
+            "model": turn_route["model"],
+            "toolCount": len(getattr(agent, "tools", []) or []),
+            "systemPromptWarmed": bool(getattr(agent, "_cached_system_prompt", None)),
+        }
+
+    async def _handle_internal_gateway_status(self, request: "web.Request") -> "web.Response":
+        """GET /internal/platform/gateway/status — platform control-plane status."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        from gateway.status import read_runtime_status
+
+        runtime = read_runtime_status() or {}
+        runner = getattr(self, "gateway_runner", None)
+        cache = getattr(runner, "_agent_cache", None)
+        return web.json_response({
+            "ok": True,
+            "platform": "hermes-agent",
+            "version": _hermes_version(),
+            "pid": os.getpid(),
+            "processMarker": self._platform_process_marker(),
+            "stateProcessMarker": f"{runtime.get('pid')}:{runtime.get('start_time')}",
+            "gatewayState": runtime.get("gateway_state"),
+            "platforms": runtime.get("platforms", {}),
+            "updatedAt": runtime.get("updated_at"),
+            "agentCacheSize": len(cache) if cache is not None else None,
+        })
+
+    async def _handle_internal_runtime_sync(self, request: "web.Request") -> "web.Response":
+        """POST /internal/platform/runtime-sync — write platform-managed runtime files."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+
+        files = self._runtime_sync_files_from_body(body)
+        targets = []
+        written = []
+        try:
+            for filename, content in files.items():
+                if not isinstance(content, str):
+                    return web.json_response(_openai_error(f"{filename} content must be a string"), status=400)
+                path, mode = self._platform_runtime_target(filename)
+                targets.append((filename, path, mode, content))
+            for filename, path, mode, content in targets:
+                self._atomic_write_text(path, content, mode)
+                written.append(filename)
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc)), status=400)
+        except Exception:
+            logger.exception("internal platform runtime-sync failed")
+            return web.json_response(_openai_error("runtime sync failed", err_type="server_error"), status=500)
+
+        return web.json_response({
+            "ok": True,
+            "written": written,
+            "reloadRecommended": bool(written),
+        })
+
+    async def _handle_internal_logs_tail(self, request: "web.Request") -> "web.Response":
+        """Bounded gateway log tail; never accepts a path or command."""
+        if not self._expected_api_key():
+            return web.json_response(_openai_error("API_SERVER_KEY is required"), status=401)
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body, err = await self._read_json_body(request)
+        if err is not None:
+            return err
+        from gateway.platform_logs import read_gateway_log
+        from hermes_constants import get_hermes_home
+        try:
+            return web.json_response(read_gateway_log(Path(get_hermes_home()), body))
+        except ValueError:
+            return web.json_response(_openai_error("Invalid log operation"), status=400)
+        except OSError:
+            return web.json_response(_openai_error("Log source unavailable"), status=503)
+
+    async def _handle_internal_pairing(self, request: "web.Request") -> "web.Response":
+        """Closed pairing operations for hosted controllers without container exec.
+
+        Grants discovered here are projected back from the platform's durable
+        configuration. No request selects a file, profile or command.
+        """
+        if not self._expected_api_key():
+            return web.json_response(_openai_error("API_SERVER_KEY is required"), status=401)
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        operation = request.match_info["operation"]
+        body, err = await self._read_json_body(request)
+        if err is not None:
+            return err
+        if not isinstance(body, dict) or body.get("channel") not in ("telegram", "line"):
+            return web.json_response(_openai_error("Invalid pairing channel"), status=400)
+        channel = body["channel"]
+        if operation == "approve":
+            if set(body) != {"channel", "code"} or not isinstance(body["code"], str) or not re.fullmatch(r"[A-Z0-9]{8}", body["code"]):
+                return web.json_response(_openai_error("Invalid pairing operation"), status=400)
+        elif operation == "allow-from":
+            if set(body) != {"channel"}:
+                return web.json_response(_openai_error("Invalid pairing operation"), status=400)
+        elif operation == "revoke":
+            mode = body.get("mode")
+            expected = {"channel", "mode", "entry"} if mode == "entry" else {"channel", "mode"}
+            if mode not in ("entry", "account", "requests") or set(body) != expected or (mode == "entry" and
+                    (not isinstance(body["entry"], str) or not re.fullmatch(r"[\x21-\x7e]{1,128}", body["entry"]))):
+                return web.json_response(_openai_error("Invalid pairing operation"), status=400)
+        else:
+            return web.json_response(_openai_error("Unknown pairing operation"), status=404)
+        store = self._platform_pairing_store()
+        if operation == "approve":
+            try:
+                result = await asyncio.to_thread(store.approve_code, channel, body["code"])
+                if result is None:
+                    return web.json_response({"status": "not_found"})
+                approved = await asyncio.to_thread(store.list_approved, channel)
+            except Exception:
+                # The grant may already be durable before a mirror update
+                # fails. The controller must reconcile, never infer refusal.
+                return web.json_response({"status": "incomplete"})
+        elif operation == "revoke":
+            removed, pending, approved = await asyncio.to_thread(
+                store.revoke_pairings, channel,
+                body.get("entry") if mode == "entry" else None,
+                pending_only=(mode == "requests"),
+            )
+        else:
+            approved = await asyncio.to_thread(store.list_approved, channel)
+        allow_from = [user["user_id"] for user in approved]
+        if operation == "revoke":
+            return web.json_response({"changed": bool(removed or pending), "removedAllowFromCount": removed,
+                                      "removedRequestCount": pending, "allowFrom": allow_from})
+        if operation == "approve":
+            return web.json_response({"status": "approved", "allowFrom": allow_from})
+        return web.json_response({"allowFrom": allow_from})
+
+    async def _handle_internal_telegram_approved_users(self, request: "web.Request") -> "web.Response":
+        """GET/POST /internal/platform/telegram/approved-users."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        store = self._platform_pairing_store()
+        if request.method == "GET":
+            return web.json_response({
+                "ok": True,
+                "platform": "telegram",
+                "users": await asyncio.to_thread(store.list_approved, "telegram"),
+            })
+
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        try:
+            users = await asyncio.to_thread(
+                store.replace_approved, "telegram", self._approved_users_from_body(body)
+            )
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc)), status=400)
+        except Exception:
+            logger.exception("internal platform approved-users sync failed")
+            return web.json_response(_openai_error("approved-users sync failed", err_type="server_error"), status=500)
+        return web.json_response({"ok": True, "platform": "telegram", "users": users})
+
+    async def _handle_internal_skills_reload(self, request: "web.Request") -> "web.Response":
+        """Authenticated Skill Store activation; never request a gateway restart."""
+        if not self._expected_api_key():
+            return web.json_response(_openai_error("API_SERVER_KEY is required"), status=401)
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body, err = await self._read_json_body(request)
+        if err is not None:
+            return err
+        skill = body.get("skill")
+        if skill is not None and (
+            not isinstance(skill, str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)?", skill)
+        ):
+            return web.json_response(_openai_error("Invalid skill slug"), status=400)
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None:
+            return web.json_response(_openai_error("gateway runner is not attached"), status=503)
+        from gateway.platform_activity import begin_platform_activity, platform_activity_scope
+        from gateway.platform_skill_reload import SkillActivationError, reload_platform_skills
+
+        lease = None
+        try:
+            lease = await begin_platform_activity()
+            with platform_activity_scope(lease):
+                result = await reload_platform_skills(runner, skill)
+            return web.json_response({"ok": True, **result})
+        except SkillActivationError as exc:
+            return web.json_response(_openai_error(str(exc)), status=422)
+        except Exception:
+            logger.exception("internal platform skills reload failed")
+            return web.json_response(_openai_error("Skill reload failed", err_type="server_error"), status=503)
+        finally:
+            if lease is not None:
+                await lease.finish()
+
+    async def _handle_internal_gateway_reload(self, request: "web.Request") -> "web.Response":
+        """POST /internal/platform/gateway/reload — request a gateway restart/reload."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None or not hasattr(runner, "request_restart"):
+            return web.json_response(_openai_error("gateway runner is not attached", err_type="server_error"), status=503)
+        # Match SIGUSR1: the platform supervisor relaunches exit 75 in-place.
+        # A clean exit would stop the container and discard its served identity.
+        started = bool(runner.request_restart(detached=False, via_service=True))
+        return web.json_response({
+            "ok": True,
+            "accepted": started,
+            "processMarker": self._platform_process_marker(),
+        }, status=202 if started else 200)
+
+    async def _handle_internal_gateway_prewarm_session(self, request: "web.Request") -> "web.Response":
+        """POST /internal/platform/gateway/prewarm-session — warm a gateway session agent."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        try:
+            source = self._source_from_prewarm_body(body)
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc)), status=400)
+
+        session_key = self._string_field(body, "sessionKey", "session_key") or None
+        session_id = self._string_field(body, "sessionId", "session_id") or None
+        started = time.time()
+        try:
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(
+                None,
+                lambda: self._prewarm_gateway_session_sync(
+                    source,
+                    session_key_override=session_key,
+                    session_id=session_id,
+                ),
+            )
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc)), status=400)
+        except Exception as exc:
+            logger.warning("internal platform gateway prewarm failed: %s", exc, exc_info=True)
+            return web.json_response(
+                _openai_error(f"gateway prewarm failed: {exc}", err_type="server_error"),
+                status=500,
+            )
+        result = {k: v for k, v in result.items() if v is not None}
+        return web.json_response({
+            "ok": True,
+            "durationMs": int((time.time() - started) * 1000),
+            **result,
+        })
+
     @_require_auth
     async def _handle_models(self, request: "web.Request") -> "web.Response":
         """GET /v1/models — hermes-agent plus configured model_routes aliases (alias + resolved
@@ -2364,9 +3182,166 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             logger.exception("[%s] GET /api/model/options failed", self.name)
             return _error_response("Failed to list model options.", 500, code="model_options_failed")
 
+    def _public_room_config_supported(self) -> bool:
+        from gateway.run import _load_gateway_config
+        from gateway.public_room import room_config_supported
+        return room_config_supported(_load_gateway_config())
+
+    def _room_moa_requested(self, body) -> bool:
+        """MoA by the pod's configuration, by the provider or model route a request names, or as a one-shot turn."""
+        from gateway.run import _load_gateway_config
+        from gateway.public_room import room_moa_configured, room_moa_runtime, room_moa_turn
+        route = self._resolve_route(body.get("model"))
+        return (room_moa_configured(_load_gateway_config())
+                or room_moa_runtime(_clean_request_string(body.get("provider")))
+                or (isinstance(route, dict)
+                    and room_moa_runtime(route.get("provider"), route.get("base_url")))
+                or room_moa_turn(body.get("input")))
+
+    def _room_policy_supported(self, policy) -> bool:
+        """v1 needs a qualified runtime; v2 also needs the platform plugin's fixed tools."""
+        from gateway.public_room import room_policy_supported
+        from tools.execution_scope import PUBLIC_ROOM_POLICY
+        if not self._public_room_config_supported():
+            return False
+        if policy == PUBLIC_ROOM_POLICY:
+            return True
+        try:
+            from hermes_cli.plugins import discover_plugins
+            discover_plugins()  # idempotent; the platform plugin registers the v2 tools
+        except Exception:
+            logger.debug("Plugin discovery failed while qualifying a room policy", exc_info=True)
+        return room_policy_supported(policy)
+
+    def _room_research_capability(self):
+        from gateway.public_room import room_research_capability
+        from tools.execution_scope import PUBLIC_ROOM_RESEARCH_POLICY
+        return (room_research_capability()
+                if self._room_policy_supported(PUBLIC_ROOM_RESEARCH_POLICY) else None)
+
+    def _room_memory_capability(self):
+        """The v3 declaration. It needs a bearer: the two memory routes refuse without one."""
+        from gateway.public_room import room_memory_capability
+        from tools.execution_scope import PUBLIC_ROOM_MEMORY_POLICY
+        return (room_memory_capability()
+                if self._expected_api_key() and self._room_policy_supported(PUBLIC_ROOM_MEMORY_POLICY)
+                else None)
+
+    def _room_memory_generation(self):
+        """The run generation of this process, or None when the routes refuse (no bearer)."""
+        if not self._expected_api_key():
+            return None
+        from gateway.room_memory import RUN_GENERATION
+        return RUN_GENERATION
+
+    def _room_memory_target(self, request: "web.Request"):
+        """(squad id, seat id) of a memory route, or the response that refuses the request.
+
+        The caller is the platform, with this pod's bearer. It names the squad
+        and the seat; the pod holds the notes of its own Agent only.
+        """
+        if not self._expected_api_key():
+            return web.json_response(_openai_error(
+                "Room memory needs an authenticated caller", code="room_memory_unavailable"), status=403)
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
+        from gateway.room_memory import valid_id
+        squad_id, seat_id = request.match_info.get("squad_id"), request.match_info.get("seat_id")
+        if not valid_id(squad_id) or not valid_id(seat_id):
+            return web.json_response(_openai_error(
+                "Invalid room memory id", code="invalid_room_memory"), status=400)
+        return squad_id, seat_id
+
+    async def _handle_room_memory_read(self, request: "web.Request") -> "web.Response":
+        """GET /v1/room-memory/{squad_id}/{seat_id}: the notes of one seat, for its owner."""
+        target = self._room_memory_target(request)
+        if isinstance(target, web.Response):
+            return target
+        from gateway.room_memory import read_store
+        try:
+            stored = await asyncio.to_thread(read_store, *target)
+        except Exception:
+            logger.exception("Room memory read failed")
+            return web.json_response(_openai_error(
+                "Room memory is unavailable", code="room_memory_unavailable",
+                err_type="server_error"), status=503)
+        return web.json_response({
+            "object": "hermes.room_memory",
+            "squad_id": target[0], "seat_id": target[1],
+            "notes": [{"id": note["id"], "text": note["text"], "saved_at": note["savedAt"]}
+                      for note in stored["notes"]],
+            "used": stored["used"],
+            "limits": {"notes": stored["limits"]["notes"], "bytes": stored["limits"]["bytes"],
+                       "note_chars": stored["limits"]["noteChars"]},
+        })
+
+    async def _handle_room_memory_delete(self, request: "web.Request") -> "web.Response":
+        """DELETE /v1/room-memory/{squad_id}/{seat_id}: forget the notes of one seat.
+
+        The owner's clear carries its request key in `Idempotency-Key`. The
+        store clears one time for one key of one seat: it removes the notes
+        and records the key in one write, and a repeat of the key answers
+        the first result with `replayed` and removes nothing. So a request
+        that comes two times, at the same moment or after a lost answer,
+        cannot remove the notes that the Agent saved after the first clear.
+
+        The platform's delete after a seat left carries no key. A seat that
+        left saves no more notes, and that delete is safe to repeat. The
+        platform sends it again when the run generation that
+        `GET /v1/capabilities` reports changes (`RUN_GENERATION`).
+
+        A store keeps each clear record for `CLEAR_RETENTION_SECONDS`. When it
+        holds `MAX_CLEARS` of them, a new key gets `409
+        room_memory_clear_limit` and the store changes nothing.
+
+        A clear also carries `X-Room-Memory-Generation`: the run generation
+        that the platform read from this pod before it sent the request. A
+        process with another generation, or a request without one, gets `409
+        room_memory_generation_mismatch` and the store changes nothing: a pod
+        restored from an old volume may have lost the record of the key.
+        """
+        target = self._room_memory_target(request)
+        if isinstance(target, web.Response):
+            return target
+        from gateway.room_memory import RoomMemoryRefusal, clear_store, delete_store, valid_id
+        request_key = request.headers.get("Idempotency-Key")
+        if request_key is not None and not valid_id(request_key):
+            return web.json_response(_openai_error(
+                "Invalid room memory request key", code="invalid_room_memory"), status=400)
+        try:
+            if request_key is None:
+                result = {"deleted": await asyncio.to_thread(delete_store, *target)}
+            else:
+                result = await asyncio.to_thread(
+                    clear_store, *target, request_key,
+                    generation=request.headers.get("X-Room-Memory-Generation"))
+        except RoomMemoryRefusal as refusal:
+            if refusal.error_type not in {"room_memory_clear_limit",
+                                          "room_memory_generation_mismatch"}:
+                logger.error("Room memory delete refused: %s", refusal.error_type)
+                return web.json_response(_openai_error(
+                    "Room memory is unavailable", code="room_memory_unavailable",
+                    err_type="server_error"), status=503)
+            # The store changed nothing. The platform reports that the clear
+            # did not take place.
+            return web.json_response(_openai_error(
+                str(refusal), code=refusal.error_type), status=409)
+        except Exception:
+            logger.exception("Room memory delete failed")
+            return web.json_response(_openai_error(
+                "Room memory is unavailable", code="room_memory_unavailable",
+                err_type="server_error"), status=503)
+        return web.json_response({"object": "hermes.room_memory.deleted",
+                                  "squad_id": target[0], "seat_id": target[1], **result})
+
     @_require_auth
     async def _handle_capabilities(self, request: "web.Request") -> "web.Response":
         """GET /v1/capabilities — the stable, machine-readable API surface for external UIs."""
+        from hermes_cli.plugins import get_plugin_manager
+        plugin_capabilities = get_plugin_manager().api_capabilities(set(self._available_host_tools()))
+
+        from gateway.public_room import ROOM_MEMORY_FEATURE, ROOM_RESEARCH_FEATURE, room_capability
         return web.json_response({
             "object": "hermes.api_server.capabilities", "platform": "hermes-agent",
             "model": self._model_name,
@@ -2380,8 +3355,29 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "features": {
                 "chat_completions": True, "chat_completions_streaming": True,
                 "responses_api": True, "responses_streaming": True, "run_submission": True,
+                "runs_idempotency_lookup": True, "session_run_provenance": True,
                 "runs_idempotency": _api_runs._idempotency_capabilities(self, store_type=RunIdempotencyStore),
                 **_STATIC_FEATURE_FLAGS,
+                "interactive_messages": True,
+                "paper_proposal_only": True,
+                "live_proposal_only": True,
+                "host_tools_v1": True,
+                "pawpilot_runtime_v2": True,
+                "squad_room_isolation": (room_capability() if self._public_room_config_supported() else None),
+                # A later policy never changes the declaration above: deployed
+                # platforms validate it with a strict schema.
+                ROOM_RESEARCH_FEATURE: self._room_research_capability(),
+                ROOM_MEMORY_FEATURE: self._room_memory_capability(),
+                # Not part of the declaration above, which never changes: the run
+                # generation of this process (gateway/room_memory.py).
+                "room_memory_generation": self._room_memory_generation(),
+                "workflow_skill_loading": True,
+                "workflow_resource_loading": True,
+                "compact_host_tools": True,
+                "plugin_capabilities": plugin_capabilities,
+                "publication_ack_v1": bool(self._expected_api_key()),
+                "host_tool_names": self._available_host_tools(),
+                "run_clarify_response": True,
                 "cors": bool(self._cors_origins),
                 # Always advertised for feature-detection; enabled follows config.
                 "browser_extension_control": {
@@ -2809,7 +3805,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             enabled_toolsets = _get_platform_tools(config, "api_server", include_default_mcp_servers=False)
             features = get_nous_subscription_features(config)
             data: List[Dict[str, Any]] = []
+            from tools.execution_scope import PUBLIC_ROOM_ONLY_TOOLSETS
             for name, label, desc in _get_effective_configurable_toolsets():
+                # Room-only tools never reach the agent this catalog describes.
+                if name in PUBLIC_ROOM_ONLY_TOOLSETS:
+                    continue
                 try:
                     tools = sorted(set(resolve_toolset(name)))
                 except Exception:
@@ -2863,7 +3863,27 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "id", "session_id", "role", "content", "tool_call_id", "tool_calls", "tool_name",
             "timestamp", "token_count", "finish_reason", "reasoning", "reasoning_content",
             "display_kind")
-        return {key: message.get(key) for key in safe_keys if key in message}
+        payload = {key: message.get(key) for key in safe_keys if key in message}
+        metadata = message.get("display_metadata")
+        run = metadata.get("api_run") if isinstance(metadata, dict) else None
+        if (message.get("role") == "user" and isinstance(run, dict)
+                and isinstance(run.get("id"), str) and re.fullmatch(r"run_[0-9a-f]{32}", run["id"])
+                and isinstance(run.get("idempotency_key"), str)
+                and re.fullmatch(r"[\x21-\x7e]{1,255}", run["idempotency_key"])):
+            payload["api_run"] = {"id": run["id"], "idempotency_key": run["idempotency_key"]}
+        if payload.get("role") == "tool" and "content" in payload:
+            payload["content"] = _safe_tool_value(payload["content"])
+        if isinstance(payload.get("tool_calls"), list):
+            calls = []
+            for call in payload["tool_calls"]:
+                if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                    function = dict(call["function"])
+                    if "arguments" in function:
+                        function["arguments"] = _safe_tool_value(function["arguments"])
+                    call = {**call, "function": function}
+                calls.append(call)
+            payload["tool_calls"] = calls
+        return payload
 
     async def _read_json_body(self, request: "web.Request") -> tuple[Dict[str, Any], Optional["web.Response"]]:
         try:
@@ -2873,6 +3893,38 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if not isinstance(body, dict):
             return {}, _error_response("Request body must be a JSON object", 400)
         return body, None
+
+    async def _room_session_refusal(self, session_id) -> Optional["web.Response"]:
+        """Refuse a request that would run a shared room session as an ordinary chat.
+
+        The rule is the one of `POST /v1/runs` (`validate_room_request`): a
+        room session runs only with its room policy, on `POST /v1/room-runs`.
+        A room session holds text of other people. An ordinary turn on it
+        would give that text to an Agent with the owner's tools and private
+        context. Each entry that loads the history of a named session for an
+        ordinary Agent asks here first, before it reads the session. A session
+        that continues a room session (a fork, a compression child) is
+        refused in the same way.
+        """
+        from gateway.public_room import is_room_session
+
+        def refusal():
+            return web.json_response(_openai_error(
+                "Invalid isolated room request", code="invalid_room_policy"), status=400)
+
+        if is_room_session(session_id):
+            return refusal()
+        db = await self._ensure_session_db_async()
+        if db is None:
+            # Without a session store no entry loads a history.
+            return None
+        try:
+            continues_room = await asyncio.to_thread(is_room_session, session_id, db)
+        except Exception:
+            logger.exception("Room session check failed")
+            return web.json_response(_openai_error(
+                "Session database unavailable", code="session_db_unavailable"), status=503)
+        return refusal() if continues_room else None
 
     async def _get_existing_session_or_404(self, session_id: str) -> tuple[Optional[Dict[str, Any]], Optional["web.Response"]]:
         db = await self._ensure_session_db_async()
@@ -3120,6 +4172,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     async def _handle_fork_session(self, request: "web.Request") -> "web.Response":
         """POST /api/sessions/{session_id}/fork — branch via current SessionDB primitives."""
         source_id = request.match_info["session_id"]
+        # A fork would keep the history of a room session under an ordinary id.
+        room_refusal = await self._room_session_refusal(source_id)
+        if room_refusal is not None:
+            return room_refusal
         source, err = await self._get_existing_session_or_404(source_id)
         if err:
             return err
@@ -3168,6 +4224,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if key_err is not None:
             return None, key_err
         session_id = request.match_info["session_id"]
+        # A room session runs only with its room policy (POST /v1/room-runs).
+        room_refusal = await self._room_session_refusal(session_id)
+        if room_refusal is not None:
+            return None, room_refusal
         session, err = await self._get_existing_session_or_404(session_id)
         if err:
             return None, err
@@ -4156,14 +5216,30 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                             self._bind_declared_conversation(
                                 getattr(agent, "session_id", None) or session_id, gateway_session_key)
                     clear_session_vars(tokens)
+        # `_run_agent` is the shared point reached by every synchronous and streaming API agent
+        # path. Acquire before scheduling the executor so no provider/tool work can begin without
+        # the supervisor's fenced platform lease. Outside hosted lifecycle mode this is an inert
+        # no-op and preserves the ordinary API behaviour.
+        from gateway.platform_activity import begin_platform_activity, platform_activity_scope
+        platform_activity_lease = await begin_platform_activity()
         self._activate_admitted_request()
         self._inflight_agent_runs += 1
         try:
             # Worker-scoped count rides along so the shutdown close gate still sees the thread
             # after this handler task is cancelled (#116535); released in the worker's finally.
-            return await _api_runs._submit_api_worker(loop, _run)
+            with platform_activity_scope(platform_activity_lease):
+                context = copy_context()
+                executor_future = _api_runs._submit_api_worker(loop, lambda: context.run(_run))
+            if platform_activity_lease.active:
+                # Residency belongs to the real worker, not to this (cancellable) wrapper.
+                return await _api_runs._await_executor_completion(executor_future)
+            return await executor_future
         finally:
             self._inflight_agent_runs -= 1
+            try:
+                await platform_activity_lease.finish()
+            except Exception as exc:
+                logger.warning("Failed to finish platform API activity lease: %s", exc)
 
     # -- /v1/runs, room grants, room dispatch: thin delegators (real methods: tests assert
     # __dict__ membership and patch the module-level implementations) ---------------------
@@ -4222,6 +5298,59 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     _handle_run_approval = _run_route_delegate("_handle_run_approval")
     _handle_steer_run = _run_route_delegate("_handle_steer_run")
     _handle_stop_run = _run_route_delegate("_handle_stop_run")
+    # Pieverse native-run surface: content-free recovery, isolated room runs, clarification.
+    _handle_run_lookup = _run_route_delegate("_handle_run_lookup")
+    _handle_room_runs = _run_route_delegate("_handle_room_runs")
+    _handle_run_clarify = _run_route_delegate("_handle_run_clarify")
+
+    # -- Authenticated host tools (Pieverse) ------------------------------------------
+
+    def _available_host_tools(self):
+        if not self._expected_api_key():
+            return []
+        from hermes_cli.tools_config import _get_platform_tools
+        from gateway.run import _load_gateway_config
+        from tools.registry import registry
+        if "api_host_tools" not in _get_platform_tools(_load_gateway_config(), "api_server"):
+            return []
+        return sorted(name for name, entry in registry._tools.items() if entry.toolset == "api_host_tools")
+
+    def _validate_host_tools(self, names):
+        if not self._expected_api_key() or not set(names) <= set(self._available_host_tools()):
+            raise ValueError("Host tools are unavailable")
+
+    async def _handle_host_tool_result(self, request: "web.Request") -> "web.Response":
+        """POST /v1/runs/{run_id}/host-tools/{call_id}/result — the platform host's answer to one
+        pending host-tool call of an authenticated run it owns (``gateway.host_tools``)."""
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        run_id = request.match_info["run_id"]
+        broker = self._run_host_tools.get(run_id)
+        if (not self._expected_api_key() or broker is None or
+            self._run_owners.get(run_id) != self._run_idempotency_scope(request)):
+            return web.json_response(_openai_error("Run not found"), status=404)
+        try:
+            raw = await request.read()
+            if len(raw) > 33792:
+                raise ValueError("Result too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict) or set(body) != {"requestHash", "result"}:
+                raise ValueError("Invalid result")
+            if not isinstance(body["requestHash"], str) or not isinstance(body["result"], dict):
+                raise ValueError("Invalid result")
+        except (ValueError, TypeError, RecursionError):
+            return web.json_response(_openai_error("Invalid host result"), status=400)
+        from gateway.host_tools import HostCallInactive
+        try:
+            broker.resolve(request.match_info["call_id"], body["requestHash"], body["result"])
+        except HostCallInactive:
+            return web.json_response(_openai_error("Call no longer active", code="host_call_inactive"), status=410)
+        except LookupError:
+            return web.json_response(_openai_error("Call no longer pending"), status=404)
+        except (ValueError, TypeError, RecursionError):
+            return web.json_response(_openai_error("Conflicting or invalid call result"), status=409)
+        return web.json_response({"resolved": True})
 
     async def _sweep_orphaned_runs(self) -> None:
         return await _api_runs._sweep_orphaned_runs(self)

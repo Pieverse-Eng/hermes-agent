@@ -35,6 +35,7 @@ from agent.model_metadata import (
     strip_opaque_replay_items,
 )
 from agent.redact import redact_sensitive_text
+from tools.execution_scope import durable_tool_calls
 from agent.turn_context import drop_stale_api_content
 from tools.todo_tool import TODO_INJECTION_HEADER
 
@@ -1224,7 +1225,9 @@ def _tool_calls_by_id(messages: List[Dict[str, Any]]) -> Dict[str, tuple]:
     for msg in messages:
         if msg.get("role") != "assistant":
             continue
-        for tc in msg.get("tool_calls") or []:
+        # The one-line summary of a pruned result is stored: like a summary,
+        # it gets no text of a room memory call.
+        for tc in durable_tool_calls(msg.get("tool_calls") or []):
             fn = _tc_get(tc, "function", {})
             out[_tc_get(tc, "id") or ""] = (_tc_get(fn, "name", "unknown"), _tc_get(fn, "arguments"))
     return out
@@ -3368,7 +3371,9 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
                 parts.append(f"[TOOL RESULT {msg.get('tool_call_id', '')}]: {content}")
                 continue
             if role == "assistant" and msg.get("tool_calls", []):
-                content += "\n[Tool calls:\n" + "\n".join(map(self._render_tool_call_for_summary, msg["tool_calls"])) + "\n]"
+                # A summary is stored: it gets no text of a room memory call.
+                tool_calls = durable_tool_calls(msg["tool_calls"])
+                content += "\n[Tool calls:\n" + "\n".join(map(self._render_tool_call_for_summary, tool_calls)) + "\n]"
             parts.append(f"[{role.upper()}]: {content}")
         return parts
 

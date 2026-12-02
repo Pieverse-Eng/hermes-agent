@@ -22,6 +22,7 @@ from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platform_activity import platform_to_thread
 from gateway.session import SessionSource, build_session_key
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE, is_global_startup_conflict
@@ -325,7 +326,7 @@ class GatewayStartupMixin:
         """
         try:
             from gateway.delivery_ledger import ledger_enabled, sweep_recoverable
-            if not await asyncio.to_thread(ledger_enabled):
+            if not await platform_to_thread(ledger_enabled):
                 return []
             # Claim only rows whose exact transport owner is connected: platform-only filtering would spend
             # a disconnected bot's retry budget because another bot on that platform is online.
@@ -337,7 +338,7 @@ class GatewayStartupMixin:
                 _deliverable_targets.update((_pval(p), None) for p in self.adapters)
             for _profile, _adapters in _profile_adapters.items():
                 _deliverable_targets.update((_pval(p), _profile) for p in _adapters)
-            claimed = await asyncio.to_thread(
+            claimed = await platform_to_thread(
                 sweep_recoverable, None,
                 deliverable_platforms={platform for platform, _ in _deliverable_targets},
                 deliverable_targets=_deliverable_targets,
@@ -450,14 +451,14 @@ class GatewayStartupMixin:
                 result = None
             with _log_suppressed(logging.DEBUG, "delivery ledger update failed", exc_info=True):
                 if result is not None and getattr(result, "success", False):
-                    await asyncio.to_thread(mark_delivered, row["obligation_id"])
+                    await platform_to_thread(mark_delivered, row["obligation_id"])
                     redelivered += 1
                     logger.info(
                         "Redelivered recovered final response to %s:%s (obligation %s, attempt %d)",
                         row["platform"], row["chat_id"], row["obligation_id"], row["attempts"],
                     )
                 else:
-                    await asyncio.to_thread(
+                    await platform_to_thread(
                         mark_failed, row["obligation_id"], str(getattr(result, "error", "") or "send failed")
                     )
         # Whatever is still waiting on a flood penalty or a retry backoff (adopted at boot, skipped as not
@@ -1102,12 +1103,33 @@ class GatewayStartupMixin:
         # Recover background processes from checkpoint (crash recovery). ``_checkpoint_path`` is
         # scope-relative, so a served secondary's turn wrote ITS home's processes.json; recover each
         # served profile's file under its scope or those processes are never re-adopted.
-        with _log_suppressed(logging.WARNING, "Process checkpoint recovery: %s"):
+        # Hosted runtime: a tracked process that survived a gateway respawn reacquires one
+        # fail-closed activity lease for the recovered set before users are served; a recovery
+        # failure aborts startup instead of leaving that work without residency.
+        from gateway.platform_activity import begin_platform_activity, platform_activity_enabled
+        try:
             from tools.process_registry import process_registry
             recovered = process_registry.recover_from_checkpoint()
             recovered += self._recover_secondary_process_checkpoints(process_registry)
             if recovered:
                 logger.info("Recovered %s background process(es) from previous run", recovered)
+                if platform_activity_enabled():
+                    recovery_lease = await begin_platform_activity()
+                    retained = process_registry.retain_running_with_platform_activity(recovery_lease)
+                    if retained:
+                        finish_recovery_lease = asyncio.create_task(recovery_lease.finish())
+                        self._background_tasks.add(finish_recovery_lease)
+                        finish_recovery_lease.add_done_callback(self._background_tasks.discard)
+                        logger.info(
+                            "Protected %d recovered background process(es) with hosted runtime activity",
+                            retained,
+                        )
+                    else:
+                        await recovery_lease.finish()
+        except Exception as exc:
+            if platform_activity_enabled():
+                raise
+            logger.warning("Process checkpoint recovery: %s", exc)
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.
         _clean_marker = _hermes_home / ".clean_shutdown"

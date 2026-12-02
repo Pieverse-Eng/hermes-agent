@@ -15,9 +15,12 @@ import dataclasses
 import json
 import os
 import re
+import signal
+import subprocess
 import time
 from contextlib import suppress
 from gateway.config import Platform
+from gateway.platform_activity import gateway_command_requires_platform_activity, platform_to_thread
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_common import _UNSET
@@ -577,9 +580,32 @@ class GatewayInboundMixin:
     ) -> Tuple[bool, Optional[str]]:
         """Slash-command / photo-burst handling on the busy fast-path → ``(handled, result)``. Each
         command's mid-run behavior is declared on its CommandDef (busy_policy / busy_handler)."""
-        from hermes_cli.commands import resolve_command as _resolve_cmd_inner
+        from hermes_cli.commands import (
+            resolve_command as _resolve_cmd_inner,
+            resolve_gateway_command_token as _resolve_gateway_token_inner,
+        )
         _evt_cmd = event.get_command()
-        _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
+        # Resolve through the gateway token first so plugin commands (and Telegram's underscored
+        # menu spelling) are recognized mid-run instead of interrupting the running agent.
+        _gateway_token_inner = _resolve_gateway_token_inner(_evt_cmd) if _evt_cmd else None
+        _cmd_def_inner = _resolve_cmd_inner(_gateway_token_inner) if _gateway_token_inner else None
+        _plugin_cmd_inner = _gateway_token_inner if _gateway_token_inner and _cmd_def_inner is None else None
+
+        if _plugin_cmd_inner:
+            _denied = self._check_slash_access(source, _plugin_cmd_inner)
+            if _denied is not None:
+                return True, _denied
+            try:
+                from hermes_cli.plugins import get_plugin_command_handler
+
+                plugin_handler = get_plugin_command_handler(_plugin_cmd_inner)
+                if plugin_handler:
+                    return True, await self._hm_run_plugin_command(
+                        source, plugin_handler, event.get_command_args().strip(),
+                    )
+            except Exception as exc:
+                logger.warning("Plugin command /%s failed during active session: %s", _plugin_cmd_inner, exc)
+            return True, f"Plugin command `/{_plugin_cmd_inner}` is unavailable."
 
         if _cmd_def_inner:
             # /status and /context are intentionally pre-gate so users always see session state.
@@ -844,7 +870,7 @@ class GatewayInboundMixin:
         )
 
     async def _hm_cmd_new(self, event, source, _quick_key):
-        if await asyncio.to_thread(self._is_telegram_topic_root_lobby, source):
+        if await platform_to_thread(self._is_telegram_topic_root_lobby, source):
             return True, self._telegram_topic_root_new_message()
         return await self._hm_confirm_destructive(
             event, "new", "This starts a fresh session and discards the current conversation history.",
@@ -1003,21 +1029,136 @@ class GatewayInboundMixin:
 
     async def _hm_run_exec_quick_command(self, command: str, exec_cmd: str) -> str:
         """Run a ``type: exec`` quick command in the gateway process (30 s cap, sanitized env — the
-        gateway process has every API key in os.environ; output is redacted too)."""
+        gateway process has every API key in os.environ; output is redacted too).
+
+        Under a hosted activity lease the shell and every descendant form an owned process group:
+        cancellation or the timeout stops the whole group, and residency is retained until the
+        shell and all live descendants have actually exited."""
+        from gateway.platform_activity import await_platform_activity_task, current_platform_activity_lease
+        from tools.environments.local import build_subprocess_env
+
+        lease = current_platform_activity_lease()
         try:
-            from tools.environments.local import build_subprocess_env
-            proc = await asyncio.create_subprocess_shell(
-                exec_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env=build_subprocess_env(),
+            spawn_kwargs: dict[str, Any] = {}
+            if os.name == "nt":
+                from hermes_cli._subprocess_compat import windows_hide_flags
+
+                spawn_kwargs["creationflags"] = windows_hide_flags() | subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                # The shell and every descendant form an owned process group. A bare
+                # Process.terminate() only stops the shell and can leave the actual command
+                # running after residency is released.
+                spawn_kwargs["start_new_session"] = True
+            spawn = asyncio.create_task(
+                asyncio.create_subprocess_shell(
+                    exec_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    env=build_subprocess_env(), **spawn_kwargs,
+                )
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+            if lease is None or not lease.active:
+                process = await spawn
+                try:
+                    stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
+                except asyncio.TimeoutError:
+                    return "Quick command timed out (30s)."
+            else:
+                process, cancelled_during_spawn = await await_platform_activity_task(spawn)
+
+                async def process_tree_live() -> bool:
+                    if os.name == "nt":
+                        return process.returncode is None
+                    try:
+                        import psutil
+
+                        for member in psutil.process_iter(["pid", "status"]):
+                            try:
+                                if (
+                                    os.getpgid(member.pid) == process.pid
+                                    and member.info["status"] != psutil.STATUS_ZOMBIE
+                                ):
+                                    return True
+                            except (OSError, psutil.Error):
+                                continue
+                    except Exception:
+                        try:
+                            os.killpg(process.pid, 0)  # windows-footgun: ok — POSIX branch
+                            return True
+                        except ProcessLookupError:
+                            pass
+                    return False
+
+                async def stop_process(*, force: bool = False) -> None:
+                    if process.returncode is not None:
+                        if not await process_tree_live():
+                            return
+                    if os.name == "nt":
+                        # taskkill /T owns descendants; TerminateProcess on the cmd.exe handle does
+                        # not. Windows has no reliable async graceful tree signal, so use its
+                        # bounded tree stop.
+                        from hermes_cli._subprocess_compat import windows_hide_flags
+
+                        killer = await asyncio.create_subprocess_exec(
+                            "taskkill", "/PID", str(process.pid), "/T", "/F",
+                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                            creationflags=windows_hide_flags(),
+                        )
+                        await killer.wait()
+                        return
+                    try:
+                        os.killpg(  # windows-footgun: ok — POSIX branch
+                            process.pid,
+                            getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM,
+                        )
+                    except ProcessLookupError:
+                        pass
+
+                async def wait_for_process_tree_exit(timeout: float) -> bool:
+                    deadline = asyncio.get_running_loop().time() + timeout
+                    while await process_tree_live():
+                        if asyncio.get_running_loop().time() >= deadline:
+                            return False
+                        await asyncio.sleep(0.01)
+                    return True
+
+                async def communicate_to_exit():
+                    communication = asyncio.create_task(process.communicate())
+                    done, _ = await asyncio.wait({communication}, timeout=30)
+                    timed_out = not done
+                    if timed_out:
+                        await stop_process()
+                        done, _ = await asyncio.wait({communication}, timeout=5)
+                        if not done:
+                            await stop_process(force=True)
+                    stdout, stderr = await communication
+                    if not await wait_for_process_tree_exit(5):
+                        await stop_process(force=True)
+                        await wait_for_process_tree_exit(5)
+                    return stdout, stderr, timed_out
+
+                communication = asyncio.create_task(communicate_to_exit())
+                if cancelled_during_spawn:
+                    stop_task = asyncio.create_task(stop_process())
+                    await await_platform_activity_task(stop_task)
+                try:
+                    stdout, stderr, timed_out = await asyncio.shield(communication)
+                    cancelled_during_communication = False
+                except asyncio.CancelledError:
+                    stop_task = asyncio.create_task(stop_process())
+                    await await_platform_activity_task(stop_task)
+                    (stdout, stderr, timed_out), _ = await await_platform_activity_task(communication)
+                    cancelled_during_communication = True
+                if cancelled_during_spawn or cancelled_during_communication:
+                    raise asyncio.CancelledError
+                if timed_out:
+                    return "Quick command timed out (30s)."
+
             output = (stdout or stderr).decode().strip()
             if output:
                 from agent.redact import redact_sensitive_text
                 output = redact_sensitive_text(output)
             return output or "Command returned no output."
-        except asyncio.TimeoutError:
-            return "Quick command timed out (30s)."
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             return f"Quick command error: {e}"
 
@@ -1060,26 +1201,30 @@ class GatewayInboundMixin:
                 from hermes_cli.plugins import get_plugin_command_handler
                 plugin_handler = get_plugin_command_handler(command.replace("_", "-"))
                 if plugin_handler:
-                    # The agent-turn path binds HERMES_SESSION_* via _set_session_env; this dispatch
-                    # sits before it, so a handler reading get_session_env() would see an empty or a
-                    # foreign (cron agent's os.environ) session (#108698). No session_entry exists yet,
-                    # so session_key is derived from source. Sync handlers run on the gateway pool
-                    # (contextvars carried), never the loop thread: blocking I/O there starves the
-                    # liveness watchdog and the process exits 75 mid-handler (#105279).
-                    _plugin_context = build_session_context(source, self.config)
-                    _plugin_context.session_key = self._session_key_for_source(source)
                     user_args = event.get_command_args().strip()
-                    with self._session_env_scope(_plugin_context):
-                        if asyncio.iscoroutinefunction(plugin_handler):
-                            result = await plugin_handler(user_args)
-                        else:
-                            result = await self._run_in_executor_with_context(plugin_handler, user_args)
-                            if asyncio.iscoroutine(result):
-                                result = await result
-                    return True, str(result) if result else None, command
+                    return True, await self._hm_run_plugin_command(source, plugin_handler, user_args), command
             except Exception as e:
                 logger.warning("Plugin command dispatch failed: %s", e)
         return False, None, command
+
+    async def _hm_run_plugin_command(self, source: SessionSource, plugin_handler, user_args: str) -> Optional[str]:
+        """Run one plugin slash command (idle and busy paths) under the caller's hosted residency."""
+        # The agent-turn path binds HERMES_SESSION_* via _set_session_env; this dispatch sits before
+        # it, so a handler reading get_session_env() would see an empty or a foreign (cron agent's
+        # os.environ) session (#108698). No session_entry exists yet, so session_key is derived from
+        # source. Sync handlers run on the gateway pool (contextvars carried), never the loop thread:
+        # blocking I/O there starves the liveness watchdog and the process exits 75 mid-handler
+        # (#105279).
+        _plugin_context = build_session_context(source, self.config)
+        _plugin_context.session_key = self._session_key_for_source(source)
+        with self._session_env_scope(_plugin_context):
+            if asyncio.iscoroutinefunction(plugin_handler):
+                result = await plugin_handler(user_args)
+            else:
+                result = await self._run_in_executor_with_context(plugin_handler, user_args)
+                if asyncio.iscoroutine(result):
+                    result = await result
+        return str(result) if result else None
 
     def _hm_bundle_slash_rewrite(
         self, event: "MessageEvent", source: SessionSource, _quick_key: str, command: str
@@ -1272,9 +1417,48 @@ class GatewayInboundMixin:
             return event, source, is_internal
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
+        """Fence every work-bearing slash dispatch before it can start."""
+        if getattr(event, "internal", False) or not gateway_command_requires_platform_activity(event.get_command()):
+            return await self._handle_message_impl(event)
+
+        from gateway.platform_activity import (
+            PlatformActivityError,
+            begin_platform_activity,
+            current_platform_activity_lease,
+            platform_activity_scope,
+        )
+
+        current_lease = current_platform_activity_lease()
+        if current_lease is not None and current_lease.reusable:
+            return await self._handle_message_impl(event)
+
+        try:
+            lease = await begin_platform_activity()
+        except PlatformActivityError as exc:
+            logger.warning("Refusing gateway command: platform activity unavailable: %s", exc)
+            return (
+                "⏳ This agent is preparing its runtime and cannot accept new work yet. "
+                "Please retry shortly."
+            )
+        try:
+            with platform_activity_scope(lease):
+                return await self._handle_message_impl(event)
+        finally:
+            try:
+                await lease.finish()
+            except PlatformActivityError as exc:
+                logger.warning("Failed to finish gateway-command activity lease: %s", exc)
+
+    async def _handle_message_impl(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent
         interrupt → get/create session → build context → run agent → return response."""
         from gateway.run import _AGENT_PENDING_SENTINEL
+        from gateway.platform_activity import (
+            PlatformActivityError,
+            begin_platform_activity,
+            current_platform_activity_lease,
+            platform_activity_scope,
+        )
         _admitted = await self._hm_admit_event(event)
         if _admitted is None:
             return None
@@ -1311,7 +1495,7 @@ class GatewayInboundMixin:
         # Pending exec approvals go through /approve and /deny only — no bare-text matching, or a
         # conversational "yes" would execute a dangerous command.
         if not is_internal:
-            if await asyncio.to_thread(self._is_telegram_topic_root_lobby, source):
+            if await platform_to_thread(self._is_telegram_topic_root_lobby, source):
                 # Debounced so a user who forgets about topic mode doesn't get ten reminders.
                 if self._should_send_telegram_lobby_reminder(source):
                     return self._telegram_topic_root_lobby_message()
@@ -1327,67 +1511,100 @@ class GatewayInboundMixin:
                     "please resend shortly."
                 )
 
-        # Claim this session before any await: many awaits sit between here and _run_agent
-        # registering the real AIAgent; without this sentinel a second message during any of them
-        # passes the "already running" guard and spins up a duplicate agent for the same session.
-        _active_session_lease, _limit_message = self._claim_active_session_slot(_quick_key, source)
-        if _limit_message is not None:
-            logger.info("Rejecting new active session %s: max_concurrent_sessions reached", _quick_key)
-            return _limit_message
-
-        event, source, is_internal = self._hm_rescue_orphaned_fifo(event, source, is_internal, _quick_key)
-
-        _claim_state = self._session_state(_quick_key)
-        if _active_session_lease is not None:
-            _claim_state.turn.lease = _active_session_lease
-        _claim_state.turn.agent = _AGENT_PENDING_SENTINEL
-        _claim_state.turn.event = event
-        _claim_state.turn.started_ts = time.time()
-        self._persist_active_agents()
-        _run_generation = self._begin_session_run_generation(_quick_key)
-
+        _platform_activity_lease = None
+        _owns_platform_activity_lease = False
+        _claimed_platform_turn = False
+        _run_generation = None
         try:
+            # Claim this session before any await: many awaits sit between here and _run_agent
+            # registering the real AIAgent; without this sentinel a second message during any of them
+            # passes the "already running" guard and spins up a duplicate agent for the same session.
+            _active_session_lease, _limit_message = self._claim_active_session_slot(_quick_key, source)
+            if _limit_message is not None:
+                logger.info("Rejecting new active session %s: max_concurrent_sessions reached", _quick_key)
+                return _limit_message
+            _claimed_platform_turn = True
+
+            event, source, is_internal = self._hm_rescue_orphaned_fifo(event, source, is_internal, _quick_key)
+
+            _claim_state = self._session_state(_quick_key)
+            if _active_session_lease is not None:
+                _claim_state.turn.lease = _active_session_lease
+            _claim_state.turn.agent = _AGENT_PENDING_SENTINEL
+            _claim_state.turn.event = event
+            _claim_state.turn.started_ts = time.time()
+            self._persist_active_agents()
+            _run_generation = self._begin_session_run_generation(_quick_key)
+
+            # Hosted Hermes must acquire the platform residency lease before it admits a user
+            # turn. The supervisor owns the heartbeat and the platform fences stale owners; this
+            # runtime only brackets actual gateway work. Ordinary Deployments have no configured
+            # socket, so `begin_platform_activity` is an inert no-op for their existing path.
             try:
-                _agent_result = await self._handle_message_with_agent(event, source, _quick_key, _run_generation)
-            except TurnLeaseTimeoutError as exc:
-                # A rejected message, not a completed turn: return before the /goal judge so it
-                # cannot consume the resend notice and enqueue a synthetic continuation loop.
-                logger.error(
-                    "Rejecting turn for routing key %s on session %s after "
-                    "turn-lease timeout; transcript load was not started and "
-                    "the user must resend",
-                    _quick_key, exc.session_id,
-                )
+                _platform_activity_lease = current_platform_activity_lease()
+                if _platform_activity_lease is None or not _platform_activity_lease.reusable:
+                    _platform_activity_lease = await begin_platform_activity()
+                    _owns_platform_activity_lease = True
+            except PlatformActivityError as exc:
+                logger.warning("Refusing new turn: platform activity lease unavailable: %s", exc)
                 return (
-                    "⏳ Another turn is still running on this session. To "
-                    "protect the transcript, this message was not processed. "
-                    "Wait for the active turn to finish, then resend it."
+                    "⏳ This agent is preparing its runtime and cannot accept a new turn yet. "
+                    "Please resend shortly."
                 )
-            try:
-                await self._run_post_turn_hooks(
-                    agent_result=_agent_result, source=source, is_internal=is_internal, event=event,
-                )
-            except Exception as _goal_exc:
-                logger.debug("post-turn hook failed: %s", _goal_exc)
-            return _agent_result
+
+            with platform_activity_scope(_platform_activity_lease):
+                try:
+                    _agent_result = await self._handle_message_with_agent(event, source, _quick_key, _run_generation)
+                except TurnLeaseTimeoutError as exc:
+                    # A rejected message, not a completed turn: return before the /goal judge so it
+                    # cannot consume the resend notice and enqueue a synthetic continuation loop.
+                    logger.error(
+                        "Rejecting turn for routing key %s on session %s after "
+                        "turn-lease timeout; transcript load was not started and "
+                        "the user must resend",
+                        _quick_key, exc.session_id,
+                    )
+                    return (
+                        "⏳ Another turn is still running on this session. To "
+                        "protect the transcript, this message was not processed. "
+                        "Wait for the active turn to finish, then resend it."
+                    )
+                try:
+                    await self._run_post_turn_hooks(
+                        agent_result=_agent_result, source=source, is_internal=is_internal, event=event,
+                    )
+                except Exception as _goal_exc:
+                    logger.debug("post-turn hook failed: %s", _goal_exc)
+                return _agent_result
         finally:
-            # One-shot restore (/moa, /model --once) must run on EVERY exit path (success,
-            # exception, interrupt); the generation guard makes a displaced turn's finalizer a no-op.
-            self._restore_pending_one_turn_model_override(_quick_key, _run_generation)
-            # SIGKILL/OOM skips finally, leaving the durable marker for the next unclean startup's
-            # recovery pass. A turn the adapter delivers hands its marker to that lifecycle, which
-            # clears it only once the reply is in the delivery ledger (else a kill in between
-            # left neither marker nor ledger row and the persisted reply was never sent).
-            if not getattr(event, "_turn_marker_handoff", False):
-                await self._clear_durable_active_turn(event)
-            # Release only this turn's generation. Eviction may immediately admit a replacement
-            # through the cold path; an unconditional release here would then clear the replacement
-            # sentinel/agent and lease. Reset/stop release their stale slot before installing a
-            # successor, preserving reset-zombie cleanup without granting gen-N successor authority.
-            self._release_running_agent_state(_quick_key, run_generation=_run_generation)
-            # Turn lease is keyed by (routing key, run generation) so this unwind can only free
-            # the lease its own turn acquired, never a newer turn's.
-            self._release_turn_lease(_quick_key, _run_generation)
+            try:
+                if _claimed_platform_turn:
+                    # One-shot restore (/moa, /model --once) must run on EVERY exit path (success,
+                    # exception, interrupt); the generation guard makes a displaced turn's finalizer a no-op.
+                    self._restore_pending_one_turn_model_override(_quick_key, _run_generation)
+                    # SIGKILL/OOM skips finally, leaving the durable marker for the next unclean startup's
+                    # recovery pass. A turn the adapter delivers hands its marker to that lifecycle, which
+                    # clears it only once the reply is in the delivery ledger (else a kill in between
+                    # left neither marker nor ledger row and the persisted reply was never sent).
+                    if not getattr(event, "_turn_marker_handoff", False):
+                        await self._clear_durable_active_turn(event)
+                    # Release only this turn's generation. Eviction may immediately admit a replacement
+                    # through the cold path; an unconditional release here would then clear the replacement
+                    # sentinel/agent and lease. Reset/stop release their stale slot before installing a
+                    # successor, preserving reset-zombie cleanup without granting gen-N successor authority.
+                    self._release_running_agent_state(_quick_key, run_generation=_run_generation)
+                    # Turn lease is keyed by (routing key, run generation) so this unwind can only free
+                    # the lease its own turn acquired, never a newer turn's.
+                    self._release_turn_lease(_quick_key, _run_generation)
+            finally:
+                try:
+                    if _owns_platform_activity_lease and _platform_activity_lease is not None:
+                        await _platform_activity_lease.finish()
+                except PlatformActivityError as exc:
+                    # The supervisor will stop heartbeats after the stream loss and the platform
+                    # expiry path owns recovery. Never let a failed terminal report mask the user's
+                    # completed/cancelled result.
+                    logger.warning("Failed to finish platform activity lease: %s", exc)
 
     def _restore_pending_one_turn_model_override(self, session_key: str, run_generation: int | None = None) -> None:
         """Restore the per-session model override captured by ``/model --once`` or ``/moa``.
@@ -1459,7 +1676,7 @@ class GatewayInboundMixin:
         """Route images natively (attach pixels at run_conversation) or pre-analyze them into text."""
         # See agent/image_routing.py. Offloaded to a thread: the decision does blocking network I/O
         # (models.dev fetch on cache miss, Ollama /api/show probe) that would stall the event loop.
-        _img_mode = await asyncio.to_thread(
+        _img_mode = await platform_to_thread(
             self._decide_image_input_mode, source=source, session_key=session_key,
         )
         if _img_mode == "native":
@@ -2016,9 +2233,9 @@ class GatewayInboundMixin:
 
     async def _transcribe_one_clip(self, path: str, transcribe_audio, transcribe_audio_local_fallback) -> Tuple[Optional[str], str]:
         """``(transcript_or_None, note)`` for one clip via configured STT with local fallback."""
-        result = await asyncio.to_thread(transcribe_audio, path, None, "gateway")
+        result = await platform_to_thread(transcribe_audio, path, None, "gateway")
         if not result.get("success"):
-            fallback = await asyncio.to_thread(transcribe_audio_local_fallback, path)
+            fallback = await platform_to_thread(transcribe_audio_local_fallback, path)
             if fallback.get("success"):
                 logger.info("Configured STT failed for %s; recovered with local STT", path)
                 result = fallback

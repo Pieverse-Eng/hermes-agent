@@ -7,7 +7,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tools.registry import registry
 from tests.gateway.test_api_server_interactive_messages import _interactive_app, context, settle
-from tests.gateway.test_api_server_runs import _make_adapter
+from tests.gateway.test_api_server_runs import _claim_run, _make_adapter
 from hermes_cli.tools_config import _get_platform_tools as native_platform_tools
 
 
@@ -206,7 +206,7 @@ async def test_finished_host_call_has_typed_nonexecution_acknowledgement(host_pl
         original = broker.call(host_plugin, {})
         event = events.get_nowait()
     adapter._run_host_tools["retained-run"] = broker
-    adapter._run_owners["retained-run"] = adapter._run_idempotency_scope(None)
+    _claim_run(adapter, "retained-run")
     route = f"/v1/runs/retained-run/host-tools/{event['callId']}/result"
     body = {"requestHash":event["requestHash"], "result":{"status":"ready"}}
     async with TestClient(TestServer(_interactive_app(adapter))) as client:

@@ -233,7 +233,8 @@ class SessionCompressionMixin:
         system_prompt: str = None, cwd: str = None, profile_name: str = None,
         compression_lock_holder: str = None, require_compression_lease: bool = True,
         require_lease_refresh: bool = False, lease_ttl_seconds: float = 300.0,
-        watermark: Optional[int] = None, watermark_ceiling: Optional[int] = None) -> None:
+        watermark: Optional[int] = None, watermark_ceiling: Optional[int] = None,
+        turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> None:
         """Atomically close a parent and publish its durable compression child: closure, child row, and
         handoff commit in one transaction, so readers see the live parent or a complete child, never an
         ended parent with a missing/empty child. *watermark* (parent's ``get_active_message_watermark`` at compression start): parent rows with ``id
@@ -249,6 +250,10 @@ class SessionCompressionMixin:
         """
         from hermes_state_errors import CompressionSessionBusyError
         def _do(conn):
+            # *turn_lease_holder*: owning the compression lease alone must not permit
+            # publication after another process took over the conversation turn.
+            self._check_session_turn_write_guard(
+                conn, parent_session_id, turn_lease_holder, turn_lease_ttl_seconds)
             if require_lease_refresh and compression_lock_holder:
                 conn.execute(
                     "UPDATE compression_locks SET expires_at = ? WHERE session_id = ? AND holder = ?",

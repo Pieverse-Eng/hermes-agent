@@ -17,6 +17,7 @@ from typing import Optional, Union
 from agent.i18n import t
 from agent.turn_context import extract_api_content_sidecar
 from gateway.config import Platform
+from gateway.platform_activity import platform_to_thread
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource, build_session_key, is_shared_multi_user_session
@@ -187,7 +188,7 @@ class GatewaySessionCommandsMixin:
         # Scoped to the profile serving this source so a multiplexed /new banner reports the
         # profile's model, not the base config's.
         try:
-            session_info = await asyncio.to_thread(self._reset_notice_session_info, source)
+            session_info = await platform_to_thread(self._reset_notice_session_info, source)
         except Exception:
             session_info = ""
         if new_entry:
@@ -195,15 +196,15 @@ class GatewaySessionCommandsMixin:
         else:  # no existing session: create one
             new_entry = await self.async_session_store.get_or_create_session(source, force_new=True)
             default_header = t("gateway.reset.header_new")
-        header = await asyncio.to_thread(self._telegram_topic_new_header, source) or default_header
+        header = await platform_to_thread(self._telegram_topic_new_header, source) or default_header
         _title_arg = event.get_command_args().strip()
         if _title_arg and self._session_db and new_entry:
             header = await self._reset_titled_header(header, new_entry.session_id, _title_arg)
         # Telegram DM topic lane: rebind (chat_id, thread_id) → session_id so the next message uses
         # the fresh session instead of switching back to the old one.
-        if await asyncio.to_thread(self._is_telegram_topic_lane, source) and new_entry is not None:
+        if await platform_to_thread(self._is_telegram_topic_lane, source) and new_entry is not None:
             try:
-                await asyncio.to_thread(self._record_telegram_topic_binding, source, new_entry)
+                await platform_to_thread(self._record_telegram_topic_binding, source, new_entry)
             except Exception:
                 logger.debug("Failed to rebind Telegram topic after /new", exc_info=True)
         _new_sid = new_entry.session_id if new_entry else None
@@ -220,8 +221,10 @@ class GatewaySessionCommandsMixin:
             _tip_line = t("gateway.reset.tip", tip=get_random_tip())
         except Exception:
             _tip_line = ""
+        scan_report = await self._scan_skills_for_session_refresh(source, new_entry)
+        report_suffix = f"\n\n{scan_report}" if scan_report else ""
         body = f"{header}\n\n{session_info}" if session_info else header
-        return EphemeralReply(f"{body}{_tip_line}")
+        return EphemeralReply(f"{body}{_tip_line}{report_suffix}")
 
     async def _reset_titled_header(self, header: str, session_id: str, title_arg: str) -> str:
         """``/new <title>``: titled header on success, else the header plus a rejection note."""
@@ -366,12 +369,39 @@ class GatewaySessionCommandsMixin:
             return False
         return self._persisted_row_proves_owner(source, row)
 
+    async def _continues_room_session(self, session_id: str) -> bool:
+        """Whether *session_id* is a shared squad room session, or continues one.
+
+        A room session holds text of other people. It runs only with its room
+        policy, on the API server's room route (``gateway/public_room.py``).
+        A channel must never attach it: the next turn would give that text to
+        an ordinary Agent with the owner's tools and private context. No admin
+        override and no ``--cross-room`` changes this.
+
+        A fork and a compression child continue a room session under another
+        id, so the parent chain is examined in the session store. A store that
+        cannot answer counts as a room session, and the caller refuses.
+        """
+        from gateway.public_room import is_room_session
+
+        store = getattr(self._session_db, "_db", self._session_db)
+        try:
+            return await platform_to_thread(is_room_session, session_id, store)
+        except Exception:
+            logger.warning(
+                "Room session check failed for %s; refusing it", session_id, exc_info=True
+            )
+            return True
+
     async def _resume_row_visible(self, source: SessionSource, row: dict, allow_all: bool) -> bool:
         """Whether a listing *row* belongs to the caller's origin (blocks cross-origin enumeration of
-        ids/previews); Matrix is room-scoped, ``--all`` needs a configured admin everywhere."""
+        ids/previews); Matrix is room-scoped, ``--all`` needs a configured admin everywhere.  A shared
+        room session is never visible, also not to an admin: its title and preview are room text."""
+        sid = str(row.get("id") or "")
+        if await self._continues_room_session(sid):
+            return False
         if allow_all and self._resume_caller_is_admin(source):
             return True
-        sid = str(row.get("id") or "")
         if source.platform == Platform.MATRIX:
             return self._same_matrix_room(source, self._gateway_session_origin_for_id(sid))
         return await self._resume_target_allowed(source, sid, allow_override=False)
@@ -459,14 +489,55 @@ class GatewaySessionCommandsMixin:
     # --------------------------------------------------------------------- /compress
 
     async def _handle_compress_command(self, event: MessageEvent) -> str:
-        """Profile-scoping wrapper around manual /compress: multiplexed gateways resolve credentials
-        through the fail-closed per-profile secret scope, which slash dispatch (unlike ``_run_agent``)
-        does not install — unscoped, /compress would raise ``UnscopedSecretError``."""
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
-            return await self._handle_compress_command_inner(event)
-        from gateway.run import _profile_runtime_scope
-        with _profile_runtime_scope(self._resolve_profile_home_for_source(event.source)):
-            return await self._handle_compress_command_inner(event)
+        """Hosted-activity and profile-scoping wrapper around manual /compress: multiplexed gateways
+        resolve credentials through the fail-closed per-profile secret scope, which slash dispatch
+        (unlike ``_run_agent``) does not install — unscoped, /compress would raise
+        ``UnscopedSecretError``.
+
+        Manual compression performs provider and persistent transcript work outside the normal
+        agent-turn branch in ``GatewayRunner._handle_message``. Hosted runtimes therefore acquire
+        their platform residency here and retain it through every tracked executor and SQLite
+        worker."""
+        from gateway.platform_activity import (
+            PlatformActivityError,
+            begin_platform_activity,
+            current_platform_activity_lease,
+            platform_activity_scope,
+        )
+
+        platform_activity_lease = current_platform_activity_lease()
+        owns_platform_activity_lease = (
+            platform_activity_lease is None
+            or not platform_activity_lease.reusable
+        )
+        if owns_platform_activity_lease:
+            try:
+                platform_activity_lease = await begin_platform_activity()
+            except PlatformActivityError as exc:
+                logger.warning(
+                    "Refusing manual compression: platform activity lease unavailable: %s",
+                    exc,
+                )
+                return (
+                    "⏳ This agent is preparing its runtime and cannot accept new work yet. "
+                    "Please retry shortly."
+                )
+
+        try:
+            with platform_activity_scope(platform_activity_lease):
+                if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+                    return await self._handle_compress_command_inner(event)
+                from gateway.run import _profile_runtime_scope
+                with _profile_runtime_scope(self._resolve_profile_home_for_source(event.source)):
+                    return await self._handle_compress_command_inner(event)
+        finally:
+            if owns_platform_activity_lease:
+                try:
+                    await platform_activity_lease.finish()
+                except PlatformActivityError as exc:
+                    logger.warning(
+                        "Failed to finish manual compression activity lease: %s", exc
+                    )
 
     async def _compress_codex_app_server_session(self, session_key: str, session_id: str) -> str:
         """Manual /compress for codex_app_server sessions: compacts the LIVE cached agent's
@@ -625,8 +696,8 @@ class GatewaySessionCommandsMixin:
                     f"failed to persist compressed transcript for session {new_session_id}")
             session_entry.session_id = new_session_id
             await self.async_session_store._save()
-            await asyncio.to_thread(self._sync_telegram_topic_binding, source, session_entry,
-                                    reason="compress-command")
+            await platform_to_thread(self._sync_telegram_topic_binding, source, session_entry,
+                                     reason="compress-command")
         elif not getattr(tmp_agent, "_last_compaction_in_place", False):
             logger.warning(
                 "Manual /compress: session rotation did not occur (session_id unchanged) and in-place "
@@ -745,7 +816,7 @@ class GatewaySessionCommandsMixin:
                 with open(temp_path, "w", encoding="utf-8") as f:
                     f.write(rendered)
 
-            await asyncio.to_thread(_render_and_write)
+            await platform_to_thread(_render_and_write)
             # Profile-aware: under multiplex the requester's bot lives in _profile_adapters, not self.adapters.
             adapter = self._delivery_adapter_for(source)
             if not adapter:
@@ -799,7 +870,7 @@ class GatewaySessionCommandsMixin:
             return t("gateway.shared.warn_passthrough", error=e)
         # Mirror the title onto the Telegram forum topic name (auto titles already do this).
         try:
-            await asyncio.to_thread(self._schedule_telegram_topic_title_rename, source, session_id, sanitized)
+            await platform_to_thread(self._schedule_telegram_topic_title_rename, source, session_id, sanitized)
         except Exception:
             logger.debug("Failed to rename Telegram topic from /title", exc_info=True)
         return t("gateway.title.set_to", title=sanitized)
@@ -847,6 +918,10 @@ class GatewaySessionCommandsMixin:
                                           allow_cross_room: bool) -> Optional[str]:
         """IDOR guard: a session id/title is a routing handle, not authority — bind /resume to the
         caller's own room (Matrix) or platform/user/chat (other adapters)."""
+        # Before the Matrix and owner checks, so `--cross-room` and an admin `--all` cannot attach a
+        # shared room session to this channel.
+        if await self._continues_room_session(target_id):
+            return t("gateway.resume.room_session_blocked", name=name)
         if source.platform == Platform.MATRIX:
             target_origin = self._gateway_session_origin_for_id(target_id)
             if self._same_matrix_room(source, target_origin) or allow_cross_room:
@@ -863,7 +938,7 @@ class GatewaySessionCommandsMixin:
         """Handle /resume command — list or switch to a previous session."""
         if not self._session_db:
             return self._session_db_unavailable_reply()
-        source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
+        source = await platform_to_thread(self._normalize_source_for_session_key, event.source)
         session_key = self._session_key_for_source(source)
         try:
             parts = shlex.split(event.get_command_args().strip())
@@ -964,7 +1039,7 @@ class GatewaySessionCommandsMixin:
             return "Usage: `/sessions search <query>`"
         if target:
             return await self._handle_resume_command(dataclasses.replace(event, text=f"/resume {target}"))
-        source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
+        source = await platform_to_thread(self._normalize_source_for_session_key, event.source)
         session_key = self._session_key_for_source(source)
         # `/sessions all` is admin-only like `/resume --all` (else any caller could enumerate other
         # origins' ids/titles/previews); a non-admin gets explicit feedback, not a silent narrowing.
@@ -973,7 +1048,7 @@ class GatewaySessionCommandsMixin:
         if include_all and not cross_origin:
             scope_notice = "_Note: `all` (cross-chat listing) requires a configured admin; showing this chat's sessions only._"
         current_entry = await self.async_session_store.get_or_create_session(source)
-        rows = await asyncio.to_thread(
+        rows = await platform_to_thread(
             query_session_listing, getattr(self._session_db, "_db", self._session_db),
             source=source.platform.value if source.platform else None,
             session_key=None if cross_origin else session_key,
@@ -982,7 +1057,13 @@ class GatewaySessionCommandsMixin:
             search_query=search_query,
             # Search filters in SQL: over-fetch so origin-invisible matches don't consume the page.
             limit=50 if search_query else 10, exclude_sources=["tool"])
-        if not cross_origin:
+        if cross_origin:
+            # An admin listing shows other origins, but never a shared room session: its title and
+            # preview are room text.
+            rows = [row for row in rows
+                    if not await self._continues_room_session(str(row.get("id") or ""))]
+        else:
+            # Scoped to the caller's own origin; this also hides every shared room session.
             rows = [row for row in rows if await self._resume_row_visible(source, row, allow_all=False)]
         rows = rows[:10]
         if search_query:

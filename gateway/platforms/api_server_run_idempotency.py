@@ -166,6 +166,43 @@ class RunIdempotencyStore:
             self._conn.commit()
         return ("missing", None) if row is None else _outcome(row, fingerprint)
 
+    def run_for_key(self, scope: str, key: str) -> str | None:
+        """Read a scoped native run identity without resubmitting its input.
+
+        Used when an authenticated caller retained its idempotency key but lost the
+        acknowledgement. It neither reserves nor extends retention. Expired terminal rows are
+        hidden without acquiring a write transaction or pruning unrelated runs; reservation paths
+        still own physical cleanup. Status and owner-death reconciliation stay in the reader."""
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT run_id, status_json, retention_until, acknowledged_at, updated_at
+                     FROM run_idempotency WHERE scope=? AND idempotency_key=?""",
+                (scope, key),
+            ).fetchone()
+        if row is None or self._expired_terminal_record(*row[1:], now=time.time()):
+            return None
+        return row[0]
+
+    def _expired_terminal_record(
+        self, status_json: str, retention_until: float,
+        acknowledged_at: float | None, updated_at: float, *, now: float,
+    ) -> bool:
+        """The expiry contract of ``_prune_stale_terminal_locked``, for recovery reads."""
+        expired = bool(
+            (acknowledged_at is not None
+             and float(acknowledged_at) <= now - self.ACKNOWLEDGED_RETENTION_SECONDS)
+            or (float(retention_until or 0) > 0 and now >= float(retention_until))
+            or (float(retention_until or 0) <= 0
+                and float(updated_at or 0) < now - self.RETENTION_SECONDS)
+        )
+        if not expired:
+            return False
+        try:
+            return json.loads(status_json).get("status") in TERMINAL_STATUSES
+        except Exception:
+            # Corrupt or unknown status cannot release an in-flight reservation.
+            return False
+
     def _prune_stale_terminal_locked(self, now: float) -> None:
         """Prune aged replay records only once their stored run is terminal (caller holds the
         lock + transaction): a long or disconnected room turn may outlive the retention window."""
@@ -223,6 +260,25 @@ class RunIdempotencyStore:
                 "UPDATE run_idempotency SET status_json=?, updated_at=? WHERE run_id=?",
                 (_encode_status(status), time.time(), run_id))
             self._conn.commit()
+
+    def interrupt_if_unsettled(self, scope: str, run_id: str, error: str) -> dict[str, Any] | None:
+        """Recover a dead owner without overwriting a concurrently settled run.
+
+        The liveness check happens outside SQLite. Re-read under the write lock so an owner
+        that saved its final result before exiting wins that race."""
+        with self._immediate_txn():
+            row = self._conn.execute(
+                "SELECT status_json FROM run_idempotency WHERE scope=? AND run_id=?",
+                (scope, run_id)).fetchone()
+            status = json.loads(row[0]) if row is not None else None
+            if status is not None and status.get("status") not in TERMINAL_STATUSES:
+                now = time.time()
+                status.update(status="interrupted", error=error, last_event="run.interrupted", updated_at=now)
+                self._conn.execute(
+                    "UPDATE run_idempotency SET status_json=?, updated_at=? WHERE scope=? AND run_id=?",
+                    (_encode_status(status), now, scope, run_id))
+            self._conn.commit()
+        return status
 
     def close(self) -> None:
         with self._lock:

@@ -39,6 +39,10 @@ from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.interrupt_compat import request_hard_interrupt
 from agent.turn_context import compression_made_progress
 from agent.session_activity import ActivityProvenance
+from gateway.platform_activity import (
+    platform_run_in_executor,
+    platform_to_thread,
+)
 from hermes_cli.config import _is_ssh_remote_tilde_cwd, cfg_get
 from hermes_cli.fallback_config import pre_agent_fallback_notice
 
@@ -251,7 +255,8 @@ async def run_codex_hygiene_compaction(
     compressor = getattr(agent, "context_compressor", None)
     count_before = getattr(compressor, "compression_count", 0)
     # copy_context carries profile secret scope / HERMES_HOME override (executors don't propagate ContextVars).
-    worker_future = asyncio.get_running_loop().run_in_executor(
+    # platform_run_in_executor: a hosted turn retains residency until this worker exits.
+    worker_future = platform_run_in_executor(
         None, copy_context().run,
         lambda: agent._compress_context(history, "", approx_tokens=approx_tokens, task_id=session_id or "default"))
     track_worker = getattr(gateway, "_track_deferred_agent_worker", None)
@@ -1577,6 +1582,11 @@ def _home_thread_env_var(platform_name: str) -> str:
     return f"{_home_target_env_var(platform_name)}_THREAD_ID"
 
 
+def _is_hosted_platform_runtime() -> bool:
+    """Return True inside Pieverse-hosted tenant pods."""
+    return bool(os.getenv("INSTANCE_ID") and os.getenv("HERMES_HOME") == "/opt/data")
+
+
 def _restart_notification_pending() -> bool:
     """Return True when a /restart completion marker is waiting to be delivered."""
     return (_hermes_home / ".restart_notify.json").exists()
@@ -2204,6 +2214,12 @@ from gateway.run_goals import GatewayGoalsMixin
 from gateway.run_agent_cache import GatewayAgentCacheMixin
 from gateway.run_profile_reconcile import GatewayProfileReconcileMixin
 from gateway.run_plugin_rewire import GatewayPluginRewireMixin
+from gateway.adaptive_model import (
+    AdaptiveResolutionError,
+    adaptive_observability_headers,
+    is_adaptive_model,
+    resolve_adaptive_model,
+)
 from gateway.platforms.base import (
     BasePlatformAdapter,
     _reply_anchor_for_event,
@@ -2583,7 +2599,7 @@ async def _probe_audio_duration(path: str) -> Optional[str]:
                     frames = wf.getnframes()
                     rate = wf.getframerate() or 1
                     return frames / float(rate)
-            return _format_duration(await asyncio.to_thread(_wav_duration))
+            return _format_duration(await platform_to_thread(_wav_duration))
         except Exception:
             pass
     if ext in (".ogg", ".opus", ".oga"):
@@ -2591,7 +2607,7 @@ async def _probe_audio_duration(path: str) -> Optional[str]:
             def _ogg_duration() -> float:
                 from mutagen.oggopus import OggOpus
                 return float(OggOpus(path).info.length)
-            return _format_duration(await asyncio.to_thread(_ogg_duration))
+            return _format_duration(await platform_to_thread(_ogg_duration))
         except Exception:
             pass
     try:
@@ -3617,6 +3633,7 @@ class GatewayRunner(
         # operations preserve the queue. Lives on SessionState.conversation.queued_events; native image
         # paths, busy-ack debounce timestamps and the monotonic run-generation counter (#28686, NEVER reset)
         # live on SessionState too. See gateway.session_stall.
+        self._skill_security_scan_on_session_refresh = True
         self._session_stall_notified: Dict[str, bool] = {}
         # Consecutive "persisted transcript lagged live cached history" turns per session key; see
         # run_turn_runner._load_turn_history (#114266). Cleared on /new.
@@ -4308,9 +4325,8 @@ class GatewayRunner(
 
     async def _run_in_executor_with_context(self, func, *args):
         """Run blocking work in the thread pool while preserving session contextvars."""
-        loop = asyncio.get_running_loop()
         ctx = copy_context()
-        return await loop.run_in_executor(self._get_executor(), ctx.run, func, *args)
+        return await platform_run_in_executor(self._get_executor(), ctx.run, func, *args)
 
     async def _run_housekeeping_in_executor(self, func, *args):
         """Run best-effort session housekeeping off the TURN pool.
@@ -4324,8 +4340,7 @@ class GatewayRunner(
         its own bounded pool; exhausting that one delays only more housekeeping, which is
         best-effort by construction.
         """
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
+        return await platform_run_in_executor(
             self._get_housekeeping_executor(), copy_context().run, func, *args)
 
     def _get_or_create_pool(self, attr: str, max_workers: int, prefix: str) -> concurrent.futures.ThreadPoolExecutor:

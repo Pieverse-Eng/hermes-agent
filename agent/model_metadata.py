@@ -2046,7 +2046,10 @@ def _resolve_bedrock_context_length(model: str, base_url: str) -> Optional[int]:
             region = resolve_bedrock_region()
     from hermes_constants import hermes_home_key
     memo_key = (hermes_home_key(), cache_key_url.rstrip('/'), model, region)
-    if region and not _bedrock_probe_failed_recently(memo_key):
+    # A shared room reply does not probe: it uses the cached window or the
+    # static table and saves nothing (no probe value, no failure memo).
+    from tools.execution_scope import is_public_room_scope
+    if region and not is_public_room_scope() and not _bedrock_probe_failed_recently(memo_key):
         probed = probe_bedrock_context_length(model, region)
         if probed:
             # The probe is the only authoritative source, so it is the only thing worth persisting:

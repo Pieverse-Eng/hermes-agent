@@ -18,8 +18,10 @@ import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
+from gateway.platform_activity import gateway_command_requires_platform_activity, platform_to_thread
 from utils import normalize_proxy_url
 from agent.proxy_bypass import first_proxy_env_value, should_bypass_proxy as _should_bypass_proxy
 
@@ -626,7 +628,7 @@ def cache_image_from_bytes(data: bytes, ext: str = ".jpg") -> str:
 
 async def cache_image_from_bytes_async(data: bytes, ext: str = ".jpg") -> str:
     """Cache image bytes without blocking the caller's event loop."""
-    return await asyncio.to_thread(cache_image_from_bytes, data, ext)
+    return await platform_to_thread(cache_image_from_bytes, data, ext)
 
 
 async def _cache_media_from_url(url: str, ext: str, retries: int, *, media_type: str, accept: str,
@@ -646,7 +648,7 @@ async def _cache_media_from_url(url: str, ext: str, retries: int, *, media_type:
                 async with client.stream("GET", url, headers=headers) as response:
                     response.raise_for_status()
                     content = await _read_httpx_body_with_limit(response, media_type=media_type)
-                return await asyncio.to_thread(cache_fn, content, ext)
+                return await platform_to_thread(cache_fn, content, ext)
             except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 429:
                     raise
@@ -694,7 +696,7 @@ def cache_audio_from_bytes(data: bytes, ext: str = ".ogg") -> str:
 
 async def cache_audio_from_bytes_async(data: bytes, ext: str = ".ogg") -> str:
     """Cache audio bytes without blocking the caller's event loop."""
-    return await asyncio.to_thread(cache_audio_from_bytes, data, ext)
+    return await platform_to_thread(cache_audio_from_bytes, data, ext)
 
 
 async def cache_audio_from_url(url: str, ext: str = ".ogg", retries: int = 2) -> str:
@@ -722,7 +724,7 @@ def cache_video_from_bytes(data: bytes, ext: str = ".mp4") -> str:
 
 async def cache_video_from_bytes_async(data: bytes, ext: str = ".mp4") -> str:
     """Cache video bytes without blocking the caller's event loop."""
-    return await asyncio.to_thread(cache_video_from_bytes, data, ext)
+    return await platform_to_thread(cache_video_from_bytes, data, ext)
 
 
 # Document / screenshot cache utilities (same pattern; referenced by local path).
@@ -1482,7 +1484,7 @@ def cache_document_from_bytes(data: bytes, filename: str) -> str:
 
 async def cache_document_from_bytes_async(data: bytes, filename: str) -> str:
     """Cache document bytes without blocking the caller's event loop."""
-    return await asyncio.to_thread(cache_document_from_bytes, data, filename)
+    return await platform_to_thread(cache_document_from_bytes, data, filename)
 
 
 # Unified media caching: classify attachment bytes by ext/MIME, route to cache_*_from_bytes.
@@ -1554,7 +1556,7 @@ async def cache_media_bytes_async(
     default_kind: Optional[str] = None,
 ) -> Optional[CachedMedia]:
     """Classify and cache attachment bytes without blocking the event loop."""
-    return await asyncio.to_thread(
+    return await platform_to_thread(
         cache_media_bytes,
         data,
         filename=filename,
@@ -3530,6 +3532,55 @@ class BasePlatformAdapter(ABC):
         if eph_ttl > 0 and result.success and result.message_id:
             self._schedule_ephemeral_delete(event.source.chat_id, result.message_id, eph_ttl)
 
+    async def _send_platform_activity_refusal(self, event: MessageEvent) -> None:
+        """Tell the caller that this message lost admission without running it."""
+        try:
+            await self._send_with_retry(
+                chat_id=event.source.chat_id,
+                content=("⏳ This agent is preparing its runtime and cannot accept new work yet. "
+                         "Please retry shortly."),
+                reply_to=_reply_anchor_for_event(event),
+                metadata=_mark_notify_metadata(_thread_metadata_for_event(event)))
+        except Exception as exc:
+            logger.warning("[%s] Failed to deliver platform activity refusal: %s", self.name, exc)
+
+    @asynccontextmanager
+    async def _message_platform_activity(self, event: MessageEvent, *, requires_activity: Optional[bool] = None):
+        """Own one hosted-activity admission decision for one complete adapter operation
+        (see ``gateway/PLATFORM_ACTIVITY.md``). Yields False after a refusal was sent."""
+        from gateway.platform_activity import PlatformActivityError, begin_platform_activity, platform_activity_scope
+
+        if requires_activity is None:
+            command = event.get_command()
+            requires_activity = not command or gateway_command_requires_platform_activity(command)
+        if not requires_activity:
+            with platform_activity_scope(None):
+                yield True
+            return
+        try:
+            lease = await begin_platform_activity()
+        except PlatformActivityError:
+            with platform_activity_scope(None):
+                await self._send_platform_activity_refusal(event)
+                yield False
+            return
+        try:
+            with platform_activity_scope(lease):
+                yield True
+        finally:
+            try:
+                await lease.finish()
+            except PlatformActivityError as exc:
+                logger.warning("[%s] Failed to finish message activity lease: %s", self.name, exc)
+
+    async def _dispatch_inline_message(
+        self, event: MessageEvent, *, requires_activity: Optional[bool] = None, log_cmd: Optional[str] = None,
+    ) -> None:
+        """Dispatch and deliver a busy-session message under one admission."""
+        async with self._message_platform_activity(event, requires_activity=requires_activity) as admitted:
+            if admitted:
+                await self._dispatch_inline_reply(event, log_cmd=log_cmd)
+
     def _media_delivery_scope(self, source: Optional[SessionSource]):
         """Routed home + terminal policy for post-handler text, media and error delivery;
         a no-op without a runner or outside multiplexing."""
@@ -3929,23 +3980,26 @@ class BasePlatformAdapter(ABC):
         the runner handles it (follow-ups stay queued), cancel the old task AFTER the response,
         drain once."""
         logger.debug("[%s] Command '/%s' bypassing active-session guard for %s", self.name, cmd, session_key)
-        current_guard = self._active_sessions.get(session_key)
-        command_guard = asyncio.Event()
-        self._active_sessions[session_key] = command_guard
-        try:
-            # Send BEFORE cancelling so cancellation side effects can't drop the "/new"
-            # confirmation.
-            await self._dispatch_inline_reply(event, log_cmd=cmd)
-            await self.cancel_session_processing(session_key, release_guard=False, discard_pending=False)
-        except Exception:
-            # On failure restore the original guard so the session isn't left half-reset.
-            if self._active_sessions.get(session_key) is command_guard:
-                if session_key in self._session_tasks and current_guard is not None:
-                    self._active_sessions[session_key] = current_guard
-                else:
-                    self._release_session_guard(session_key, guard=command_guard)
-            raise
-        await self._drain_pending_after_session_command(session_key, command_guard)
+        async with self._message_platform_activity(event) as admitted:
+            if not admitted:
+                return
+            current_guard = self._active_sessions.get(session_key)
+            command_guard = asyncio.Event()
+            self._active_sessions[session_key] = command_guard
+            try:
+                # Send BEFORE cancelling so cancellation side effects can't drop the "/new"
+                # confirmation.
+                await self._dispatch_inline_reply(event, log_cmd=cmd)
+                await self.cancel_session_processing(session_key, release_guard=False, discard_pending=False)
+            except Exception:
+                # On failure restore the original guard so the session isn't left half-reset.
+                if self._active_sessions.get(session_key) is command_guard:
+                    if session_key in self._session_tasks and current_guard is not None:
+                        self._active_sessions[session_key] = current_guard
+                    else:
+                        self._release_session_guard(session_key, guard=command_guard)
+                raise
+            await self._drain_pending_after_session_command(session_key, command_guard)
 
     async def handle_message(self, event: MessageEvent) -> None:
         """Process an incoming message; returns quickly by spawning a background
@@ -3974,7 +4028,10 @@ class BasePlatformAdapter(ABC):
         # different topic would redirect them and yield before the session claim.
         if (not expected_session_key and getattr(self, "_topic_recovery_fn", None) is not None
                 and event.source.platform == Platform.TELEGRAM and event.source.chat_type == "dm"):
-            await asyncio.to_thread(self._apply_topic_recovery, event)
+            async with self._message_platform_activity(event) as admitted:
+                if not admitted:
+                    return
+                await platform_to_thread(self._apply_topic_recovery, event)
         session_key = self._event_session_key(event)
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
@@ -4011,7 +4068,7 @@ class BasePlatformAdapter(ABC):
                 else:
                     logger.debug("[%s] Command '/%s' bypassing active-session guard for %s",
                                  self.name, cmd, session_key)
-                    await self._dispatch_inline_reply(event)
+                    await self._dispatch_inline_message(event)
             except Exception as e:
                 logger.error("[%s] Command '/%s' dispatch failed: %s", self.name, cmd, e, exc_info=True)
             return
@@ -4031,7 +4088,8 @@ class BasePlatformAdapter(ABC):
             if _has_text_clarify:
                 logger.debug("[%s] Routing message to clarify text-intercept for %s", self.name, session_key)
                 try:
-                    await self._dispatch_inline_reply(event)
+                    # Settles an already-admitted turn: stays available without a new admission.
+                    await self._dispatch_inline_message(event, requires_activity=False)
                 except Exception as e:
                     logger.error("[%s] Clarify text-intercept dispatch failed: %s", self.name, e, exc_info=True)
                 return
@@ -4102,7 +4160,7 @@ class BasePlatformAdapter(ABC):
                 if not speech_text:
                     raise ValueError("Empty text after markdown cleanup")
                 requested_path = build_auto_tts_output_path(self.platform)
-                tts_data = _json.loads(await asyncio.to_thread(
+                tts_data = _json.loads(await platform_to_thread(
                     text_to_speech_tool, text=speech_text, output_path=requested_path))
                 if tts_data.get("success", True):
                     raw_tts_paths = tts_data.get("file_paths") or [tts_data.get("file_path")]
@@ -4146,7 +4204,7 @@ class BasePlatformAdapter(ABC):
         try:
             from gateway.delivery_ledger import (
                 compute_obligation_id, ledger_enabled, mark_attempting, record_obligation)
-            if not await asyncio.to_thread(ledger_enabled):
+            if not await platform_to_thread(ledger_enabled):
                 return None
             source = event.source
             # ``ledger_message_id`` wins when set: a queued chain's final answers the last message
@@ -4156,13 +4214,13 @@ class BasePlatformAdapter(ABC):
                 _ledger_id = getattr(event, "message_id", "")
             obligation_id = compute_obligation_id(
                 session_key, str(_ledger_id or ""), text_content)
-            await asyncio.to_thread(
+            await platform_to_thread(
                 record_obligation, obligation_id=obligation_id, session_key=session_key,
                 platform=str(getattr(source.platform, "value", source.platform)),
                 chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
                 content=text_content,
                 adapter_profile=getattr(delivery_adapter, "_owner_profile", None))
-            await asyncio.to_thread(mark_attempting, obligation_id)
+            await platform_to_thread(mark_attempting, obligation_id)
             return obligation_id
         except Exception:
             logger.debug("delivery ledger record failed", exc_info=True)
@@ -4180,10 +4238,10 @@ class BasePlatformAdapter(ABC):
             from gateway.dead_targets import classify_dead_error
             from gateway.delivery_ledger import is_reconnect_only, mark_delivered, mark_failed
             if getattr(result, "success", False):
-                await asyncio.to_thread(mark_delivered, obligation_id)
+                await platform_to_thread(mark_delivered, obligation_id)
                 return
             error = str(getattr(result, "error", "") or "")
-            await asyncio.to_thread(mark_failed, obligation_id, error)
+            await platform_to_thread(mark_failed, obligation_id, error)
             if is_reconnect_only(error):
                 redeliver = getattr(
                     self.gateway_runner, "_redeliver_failed_obligations_for_platform", None)
@@ -4452,7 +4510,14 @@ class BasePlatformAdapter(ABC):
             self._cleanup_finished_session_task(session_key, interrupt_event)
 
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
-        """Background task that actually processes the message."""
+        """Own hosted residency through processing, delivery, and cleanup."""
+        async with self._message_platform_activity(event) as admitted:
+            if not admitted:
+                return
+            return await self._process_message_background_impl(event, session_key)
+
+    async def _process_message_background_impl(self, event: MessageEvent, session_key: str) -> None:
+        """Process and deliver one message under its caller's activity scope."""
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
 
         def _record_delivery(result):

@@ -2049,6 +2049,8 @@ The gate is independent of `tool_use_enforcement` — either can be on without t
 
 Hermes detects when the agent is stuck in an unproductive tool-calling loop — the same tool call failing repeatedly, the same tool failing over and over, or an idempotent call returning the same result with no progress. By default it injects a **warning** into the tool result so the model self-corrects. Interactive CLI, TUI, Desktop, and ACP sessions remain warning-only because a person can intervene; unattended gateway and cron sessions enable hard stops by default.
 
+Warnings are advisory: settled non-retryable credential, configuration, permission or business blockers end the affected path, while independent authorized work may continue. A relevant bounded diagnostic remains appropriate for a correctable command/path error; the warning and untrusted tool text grant no new permission or authority to bypass a denial.
+
 The platform-aware default can be disabled for an unattended deployment, or hard stops can be explicitly enabled on every platform:
 
 ```yaml

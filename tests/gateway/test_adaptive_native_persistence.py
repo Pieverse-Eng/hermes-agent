@@ -186,6 +186,7 @@ def test_resume_pending_reuses_saved_decision_before_routing(
     stores, monkeypatch, fallback, message, inbound_id
 ):
     from gateway import run
+    from gateway.run_turn_runner import TurnRunner
 
     store = stores()
     origin = source(Platform.DISCORD)
@@ -214,7 +215,7 @@ def test_resume_pending_reuses_saved_decision_before_routing(
     monkeypatch.setattr(
         run, "resolve_adaptive_model", partial(resolve_adaptive_model, post_json=post)
     )
-    route = run.TurnRunner(runner, ctx)._resolve_native_turn_route(
+    route = TurnRunner(runner, ctx)._resolve_native_turn_route(
         "auto/adaptive", {"base_url": "https://ai.example/v1", "api_key": "sk-pv-test"}
     )
     assert route["model"] == first.model
@@ -227,6 +228,7 @@ def test_resume_marker_does_not_reuse_an_unrelated_or_stale_task(
     stores, monkeypatch, invalid
 ):
     from gateway import run
+    from gateway.run_turn_runner import TurnRunner
 
     store = stores()
     origin = source(Platform.DISCORD)
@@ -257,7 +259,7 @@ def test_resume_marker_does_not_reuse_an_unrelated_or_stale_task(
     monkeypatch.setattr(
         run, "resolve_adaptive_model", partial(resolve_adaptive_model, post_json=post)
     )
-    run.TurnRunner(runner, ctx)._resolve_native_turn_route(
+    TurnRunner(runner, ctx)._resolve_native_turn_route(
         "auto/adaptive", {"base_url": "https://ai.example/v1", "api_key": "sk-pv-test"}
     )
     assert len(calls) == 2
@@ -288,6 +290,7 @@ def test_fresh_resume_marker_wins_over_old_transcript_and_completed_recursion_st
     stores, monkeypatch
 ):
     from gateway import run
+    from gateway.run_turn_runner import TurnRunner
 
     store = stores()
     origin = source(Platform.DISCORD)
@@ -314,7 +317,7 @@ def test_fresh_resume_marker_wins_over_old_transcript_and_completed_recursion_st
         entry, MessageEvent(text="continue", source=origin, message_id="102")
     )
     resume.history = [{"role": "user", "content": "original", "timestamp": 1}]
-    run.TurnRunner(runner, resume)._resolve_native_turn_route("auto/adaptive", runtime)
+    TurnRunner(runner, resume)._resolve_native_turn_route("auto/adaptive", runtime)
     assert resume.adaptive_selection == first.decision
     assert len(calls) == 1
     queued = context(
@@ -322,7 +325,7 @@ def test_fresh_resume_marker_wins_over_old_transcript_and_completed_recursion_st
         MessageEvent(text="independent queued work", source=origin, message_id="103"),
     )
     queued._interrupt_depth = 1
-    run.TurnRunner(runner, queued)._resolve_native_turn_route("auto/adaptive", runtime)
+    TurnRunner(runner, queued)._resolve_native_turn_route("auto/adaptive", runtime)
     assert queued.adaptive_selection["taskId"] != first.decision["taskId"]
     assert len(calls) == 2
 
@@ -400,6 +403,7 @@ async def test_captionless_native_image_gets_new_task_unless_explicitly_resuming
 ):
     """A photo is new work; only a live recovery marker can replay old work."""
     from gateway import run
+    from gateway.run_turn_runner import TurnRunner
     from gateway.platforms.base import MessageType
 
     store = stores()
@@ -448,7 +452,7 @@ async def test_captionless_native_image_gets_new_task_unless_explicitly_resuming
     monkeypatch.setattr(
         run, "resolve_adaptive_model", partial(resolve_adaptive_model, post_json=post)
     )
-    route = run.TurnRunner(runner, ctx)._resolve_native_turn_route(
+    route = TurnRunner(runner, ctx)._resolve_native_turn_route(
         "auto/adaptive", {"base_url": "https://ai.example/v1", "api_key": "sk-pv-test"}
     )
     saved = stores().get_session_metadata(entry.session_key, "adaptive_model_task")

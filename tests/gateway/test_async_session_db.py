@@ -2,8 +2,8 @@
 
 The gateway runs one asyncio loop for every session; SessionDB is synchronous,
 so a raw call on the loop freezes every conversation until it returns.
-AsyncSessionDB offloads each call via asyncio.to_thread. These tests pin the
-facade's contract.
+AsyncSessionDB offloads each call to a worker. These tests pin the facade's
+behavior.
 """
 
 import asyncio

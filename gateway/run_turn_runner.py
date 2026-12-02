@@ -1043,7 +1043,8 @@ class TurnRunner:
         agent = evicted[0] if isinstance(evicted, tuple) and evicted else None
         return agent if agent and agent is not _AGENT_PENDING_SENTINEL else None
 
-    def _lookup_cached_agent(self, sig, cache_lock, cache, max_iterations, peek_sid, dead, msg_count):
+    def _lookup_cached_agent(self, sig, cache_lock, cache, max_iterations, peek_sid, dead, msg_count,
+                             turn_route=None):
         ctx = self._ctx
         out = self._CachedAgentLookup()
         if not (cache_lock and cache is not None):
@@ -1059,9 +1060,20 @@ class TurnRunner:
             # Same session_key, other conversation: the counts track DIFFERENT DB rows, so the
             # comparison is meaningless — REUSE rather than bust the prompt cache on every switch.
             sid_mismatch = cached_sid is not None and ctx.session_id is not None and cached_sid != ctx.session_id
+            # An adaptive native turn must never infer on a cached agent serving another runtime.
+            adaptive_identity_mismatch = (
+                ctx.adaptive_disable_fallback
+                and not self._adaptive_cached_agent_matches_route(cached[0], turn_route or {})
+            )
+            if adaptive_identity_mismatch:
+                logger.info(
+                    "Agent cache invalidated for adaptive session %s: "
+                    "cached live runtime does not match selected primary",
+                    ctx.session_key,
+                )
             # Re-validate the outside-lock dead-session peek against the tuple read under THIS lock:
             # a stale "dead" verdict must never be applied to a different (possibly live) agent.
-            if sid_mismatch and dead and cached_sid == peek_sid:
+            elif sid_mismatch and dead and cached_sid == peek_sid:
                 logger.info(
                     "Agent cache invalidated for session %s: "
                     "cached agent's session_id %s is ended in "
@@ -1133,9 +1145,17 @@ class TurnRunner:
         ctx = self._ctx
         runner = self._runner
         skip_context_files = self._skip_context_files(platform_key)
+        cache_keys = runner._extract_cache_busting_config(ctx.user_config)
         sig = runner._agent_config_signature(
             turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
-            cache_keys=runner._extract_cache_busting_config(ctx.user_config),
+            cache_keys=cache_keys,
+            user_id=getattr(ctx.source, "user_id", None),
+            user_id_alt=getattr(ctx.source, "user_id_alt", None),
+            skip_context_files=skip_context_files,
+        )
+        prewarm_template_sig = runner._agent_config_signature(
+            turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, "",
+            cache_keys=cache_keys,
             user_id=getattr(ctx.source, "user_id", None),
             user_id_alt=getattr(ctx.source, "user_id_alt", None),
             skip_context_files=skip_context_files,
@@ -1144,19 +1164,41 @@ class TurnRunner:
         cache = getattr(runner, "_agent_cache", None)
         peek_sid, dead = self._cached_sid_is_dead(cache_lock, cache)
         msg_count = self._current_message_count()
-        found = self._lookup_cached_agent(sig, cache_lock, cache, max_iterations, peek_sid, dead, msg_count)
+        found = self._lookup_cached_agent(
+            sig, cache_lock, cache, max_iterations, peek_sid, dead, msg_count, turn_route=turn_route,
+        )
         agent = found.agent
         # Lock released — refresh the reused agent's fallback chain from disk OUTSIDE the cache lock
         # (disk I/O under the lock stalls the idle-sweep watcher and Discord heartbeats). A chain
         # configured after caching must reach the next turn; per-session serialization keeps it safe.
+        # An adaptive native turn is pinned to its selected primary: no fallback chain.
         if found.reused and agent is not None:
-            self._runner._apply_fallback_chain_to_agent(agent, runner._refresh_fallback_model())
+            self._runner._apply_fallback_chain_to_agent(
+                agent, None if ctx.adaptive_disable_fallback else runner._refresh_fallback_model(),
+            )
         if found.evicted is not None:
             self._release_evicted_agent(found.evicted)
         if agent is None:
+            prewarmed_system_prompt = prewarm_template_key = None
+            prewarm_template = runner._telegram_dm_threadless_prewarm_prompt_for_source(
+                ctx.source, prewarm_template_sig,
+            )
+            if isinstance(prewarm_template, tuple):
+                prewarmed_system_prompt, prewarm_template_key = prewarm_template
             agent = self._build_fresh_agent(
                 turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr, skip_context_files,
             )
+            if ctx.adaptive_disable_fallback:
+                runner._apply_fallback_chain_to_agent(agent, None)
+            if prewarmed_system_prompt and getattr(agent, "_cached_system_prompt", None) is None:
+                agent._cached_system_prompt = prewarmed_system_prompt
+                logger.debug(
+                    "Seeded Telegram DM topic agent system prompt from "
+                    "threadless platform prewarm template "
+                    "(session=%s template=%s)",
+                    ctx.session_key,
+                    prewarm_template_key,
+                )
             if cache_lock and cache is not None:
                 with cache_lock:
                     # Record the snapshot's session_id with message_count so the cross-process guard
@@ -1242,8 +1284,10 @@ class TurnRunner:
                                    stream_delta_cb, interim_assistant_cb, want_interim_messages):
         """Per-message state — callbacks and reasoning config change every turn, so they aren't
         baked into the cached agent."""
+        from gateway.run import adaptive_observability_headers
         ctx = self._ctx
         runner = self._runner
+        agent._adaptive_observability_headers = adaptive_observability_headers(ctx.adaptive_selection)
         agent._notification_config = ctx.user_config
         agent._notification_platform = ctx.source.platform
         # ALWAYS attached (never gated to None): its body gates each event class, and subagent-
@@ -1696,7 +1740,10 @@ class TurnRunner:
         register_gateway_notify(session_key, self._approval_notify_sync)
         try:
             api_message = _wrap_current_message_with_observed_context(self._native_image_run_message(), observed_group_context)
-            kwargs = {"conversation_history": agent_history, "task_id": ctx.session_id}
+            kwargs = {
+                "conversation_history": agent_history,
+                "task_id": ctx.adaptive_selection["taskId"] if ctx.adaptive_selection else ctx.session_id,
+            }
             if _accepts_keyword(agent.run_conversation, "turn_author"):
                 # Sent on every transport: a provider gating durable writes needs the bot flag in a DM too.
                 kwargs["turn_author"] = {"id": ctx.source.user_id or None, "name": ctx.source.user_name or None,
@@ -1881,6 +1928,85 @@ class TurnRunner:
         unique_tags = (["[[audio_as_voice]]"] if has_voice_directive else []) + list(dict.fromkeys(media_tags))
         return final_response + "\n" + "\n".join(unique_tags)
 
+    # ── adaptive native model routing (Pieverse) ───────────────────────────────────────────
+
+    def _fresh_resume_pending_entry(self):
+        """Use the native recovery marker only for this live session and window."""
+        from gateway.run import _auto_continue_freshness_window, _is_fresh_gateway_interruption, _last_transcript_timestamp
+        ctx = self._ctx
+        # A completed queued turn is new work, even while the outer recovery
+        # marker awaits cleanup. Interrupted recursion already carries its snapshot.
+        if not ctx.session_key or ctx._interrupt_depth > 0:
+            return None
+        entry = self._runner.session_store._entries.get(ctx.session_key)
+        if (
+            entry is None
+            or entry.session_id != ctx.session_id
+            or getattr(entry, "suspended", False)
+            or not getattr(entry, "resume_pending", False)
+        ):
+            return None
+        window = _auto_continue_freshness_window()
+        if _is_fresh_gateway_interruption(
+            _last_transcript_timestamp(ctx.history), window_secs=window
+        ) or _is_fresh_gateway_interruption(
+            getattr(entry, "last_resume_marked_at", None), window_secs=window
+        ):
+            return entry
+        return None
+
+    def _resolve_native_turn_route(self, model: str, runtime_kwargs: dict) -> dict:
+        """Resolve the native turn's primary before signature/construction."""
+        from gateway.run import is_adaptive_model, resolve_adaptive_model
+        ctx = self._ctx
+        if not is_adaptive_model(model):
+            return self._runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs)
+
+        ctx.adaptive_resume_pending = self._fresh_resume_pending_entry() is not None
+        if ctx.adaptive_snapshot:
+            decision = dict(ctx.adaptive_snapshot["decision"])
+            selected_model = decision["model"]
+        else:
+            max_output_tokens = runtime_kwargs.get("max_tokens")
+            if not isinstance(max_output_tokens, int) or max_output_tokens <= 0:
+                max_output_tokens = 8192
+            selection = resolve_adaptive_model(
+                ctx=ctx,
+                session_store=self._runner.session_store,
+                base_url=runtime_kwargs.get("base_url"),
+                api_key=runtime_kwargs.get("api_key"),
+                max_output_tokens=max_output_tokens,
+            )
+            decision = dict(selection.decision)
+            selected_model = selection.model
+            ctx.adaptive_snapshot = self._runner.session_store.get_session_metadata(
+                ctx.session_key, "adaptive_model_task", None
+            )
+        ctx.adaptive_selection = decision
+        ctx.adaptive_disable_fallback = True
+        return self._runner._resolve_turn_agent_config(ctx.message, selected_model, runtime_kwargs)
+
+    @staticmethod
+    def _adaptive_cached_agent_matches_route(agent: Any, turn_route: dict) -> bool:
+        """Only reuse an agent that is still serving the selected primary."""
+        if agent is None or getattr(agent, "_fallback_activated", False):
+            return False
+        selected_model = str(turn_route.get("model") or "")
+        runtime = turn_route.get("runtime") or {}
+        selected_provider = str(runtime.get("provider") or "")
+        primary = getattr(agent, "_primary_runtime", None) or {}
+        return (
+            str(getattr(agent, "model", "") or "") == selected_model
+            and str(primary.get("model") or "") == selected_model
+            and str(getattr(agent, "provider", "") or "") == selected_provider
+            and str(primary.get("provider") or "") == selected_provider
+        )
+
+    @staticmethod
+    def _adaptive_snapshot_for_followup(result: dict, ctx: TurnContext) -> dict | None:
+        """Pin interrupted recursion; normal queued turns start a new task."""
+        return ctx.adaptive_snapshot if result.get("interrupted") else None
+
     def run_sync(self):
         """Executor-thread body of the turn; returns the gateway result dict.
 
@@ -1939,7 +2065,15 @@ class TurnRunner:
         runner._reasoning_config = reasoning_config
         runner._service_tier = runner._resolve_session_service_tier(source=ctx.source, session_key=ctx.session_key)
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
-        turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs)
+        from gateway.run import AdaptiveResolutionError
+        try:
+            turn_route = self._resolve_native_turn_route(model, runtime_kwargs)
+        except AdaptiveResolutionError as exc:
+            logger.error("Adaptive model resolution failed: %s", exc)
+            return {
+                "final_response": f"⚠️ Adaptive model routing failed: {exc}",
+                "messages": [], "api_calls": 0, "tools": [],
+            }
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )

@@ -114,6 +114,7 @@ tools:
       - todo_list
       - process_manage
       - cronjob_manage
+    always_visible_tools: [] # selected plugin/MCP tools keep their full schemas
 ```
 
 The default `defer` list also includes the selected desktop GUI helpers listed
@@ -129,6 +130,7 @@ shipped curated set; the runtime fallback uses the same value.
 | `listing` | `auto` | Embed a skills-style manifest of every deferred tool (name + first sentence of its description, ≤60 chars, grouped by MCP server) in the `tool_search` bridge description. `auto` includes it when it fits the budget (falling back to names-only, then to the tier-2 server summary); `on`/`off` force either way. |
 | `listing_max_tokens` | `4000` | Absolute cap on the embedded listing, regardless of context size. Range 200–60000. Large catalogs degrade to names-only or per-server summaries, keeping full schemas available through search. |
 | `defer` | Curated list | Tool names replaced by the bridge by default. The list may include cold built-in tools as well as MCP/plugin tools; an explicit list replaces it, and `[]` disables deferral for every tool. |
+| `always_visible_tools` | `[]` | Exact plugin/MCP tool names whose full schemas remain directly visible while all other eligible tools stay deferred. This does not enable a tool or its toolset; use it sparingly for high-frequency tools that are already available in the session. |
 
 Per-call array caps are internal safety bounds, not configuration. Over-cap
 calls return an error so the model can retry with a smaller batch.
