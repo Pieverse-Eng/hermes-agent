@@ -5,7 +5,14 @@ import re
 from agent.redact import redact_sensitive_text
 
 from agent.credential_persistence import _is_secret_payload_key, _normalize_key
-from agent.redact import _JSON_KEY_NAMES, _SENSITIVE_BODY_KEYS
+from agent.redact import _JSON_KEY_NAMES
+
+# Request-body credential field names (upstream dropped its copy of this set).
+_SENSITIVE_BODY_KEYS = frozenset({
+    "access_token", "refresh_token", "id_token", "token", "api_key", "apikey",
+    "client_secret", "password", "auth", "jwt", "secret", "private_key",
+    "authorization", "key",
+})
 
 json_secret_key = re.compile(_JSON_KEY_NAMES, re.IGNORECASE)
 json_field = re.compile(r'("(?:\\.|[^"\\])*")\s*:\s*')
