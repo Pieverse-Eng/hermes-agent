@@ -517,3 +517,116 @@ async def test_runs_default_to_configured_system_prompt(body, expected):
             assert response.status == 202
             await settle(adapter, (await response.json())["run_id"])
     assert create_agent.call_args.kwargs["ephemeral_system_prompt"] == expected
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_resume_tip_refuses_native_run_without_consuming_key(tmp_path):
+    """A native continuation whose compression tip cannot be resolved must not run on the
+    pre-compression session just because its rows are still readable (as on main): 503, no run
+    state, and the Idempotency-Key admits the retry once the session DB answers again."""
+    from tests.gateway.test_api_server_runs import _use_idempotency_db
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("chat", "api_server")
+    db.append_message("chat", "user", "still readable")
+    adapter = _make_adapter()
+    adapter._session_db = db
+    _use_idempotency_db(adapter, tmp_path / "idem.db")
+    agent = RecordingAgent()
+    body, headers = {"input": "continue", "session_id": "chat"}, {"Idempotency-Key": "resume-turn"}
+    try:
+        with patch.object(adapter, "_create_agent", return_value=agent):
+            async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+                with patch.object(db, "resolve_resume_session_id", side_effect=RuntimeError("database is locked")):
+                    refused = await cli.post("/v1/runs", json=body, headers=headers)
+                assert refused.status == 503
+                assert (await refused.json())["error"]["code"] == "session_db_unavailable"
+                assert (adapter._run_statuses, adapter._active_run_tasks, adapter._run_owners) == ({}, {}, {})
+                assert adapter.active_agent_work_count() == 0 and agent.histories == []
+                retried = await cli.post("/v1/runs", json=body, headers=headers)
+                assert retried.status == 202
+                accepted = await retried.json()
+                assert accepted["replayed"] is False
+                await settle(adapter, accepted["run_id"])
+        assert agent.histories == [db.get_messages_as_conversation("chat")]
+    finally:
+        adapter._run_idempotency_store.close()
+        db.close()
+
+
+class _HeldHandoff:
+    """Stands in for the live Bot Chat handoff and parks it until the test releases it."""
+
+    def __init__(self):
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+        self.outcome = None  # None: no live owner, the run executes here
+
+    async def __call__(self, session_id, message, author):
+        self.entered.set()
+        await self.release.wait()
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ending", "terminal"),
+    [("stop", "cancelled"), ("cancel", "cancelled"), ("shutdown", "interrupted"), ("error", "failed")],
+)
+async def test_pending_live_handoff_is_tracked_work_and_always_ends_the_run(tmp_path, ending, terminal):
+    """The live Bot Chat handoff runs inside the run's tracked task (main registers that task with
+    no await after admission): while it waits the drain sees active work, and /stop, a task cancel,
+    gateway shutdown or a failing handoff each end the run terminal, never ``queued`` without a
+    task, with the accounting released and the Idempotency-Key replaying that terminal state."""
+    from tests.gateway.test_api_server_runs import _use_idempotency_db
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("chat", "api_server")
+    adapter = _make_adapter()
+    adapter._session_db = db
+    _use_idempotency_db(adapter, tmp_path / "idem.db")
+    handoff = _HeldHandoff()
+    body, headers = {"input": "continue", "session_id": "chat"}, {"Idempotency-Key": f"held-{ending}"}
+    try:
+        with patch.object(adapter, "_admit_to_live_bot_chat", handoff), \
+                patch.object(adapter, "_create_agent") as create_agent:
+            async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+                # Admission answers without waiting for the handoff it hands to the run's task.
+                response = await asyncio.wait_for(cli.post("/v1/runs", json=body, headers=headers), 5)
+                assert response.status == 202
+                run_id = (await response.json())["run_id"]
+                await asyncio.wait_for(handoff.entered.wait(), 5)
+                task = adapter._active_run_tasks[run_id]
+                assert adapter._pending_agent_requests == 0
+                assert adapter.active_agent_work_count() == 1, "the drain and the cap must see the wait"
+                assert adapter._run_statuses[run_id]["status"] == "queued"
+                if ending == "stop":
+                    assert (await cli.post(f"/v1/runs/{run_id}/stop")).status == 200
+                    handoff.release.set()
+                elif ending == "cancel":
+                    task.cancel()
+                elif ending == "shutdown":
+                    adapter.interrupt_active_runs("gateway shutdown")
+                    task.cancel()
+                else:
+                    handoff.outcome = RuntimeError("mailbox unreadable")
+                    handoff.release.set()
+                done, _ = await asyncio.wait({task}, timeout=5)
+                assert task in done
+                status = adapter._run_statuses[run_id]
+                assert status["status"] == terminal, status
+                if ending == "error":
+                    assert "mailbox unreadable" in status["error"]
+                assert run_id not in adapter._active_run_tasks
+                assert adapter.active_agent_work_count() == 0 and adapter._pending_agent_requests == 0
+                create_agent.assert_not_called()
+                events = [event for _, event in adapter._run_streams[run_id].backlog]
+                assert events[-1] is None and events[-2]["event"] == f"run.{terminal}"
+                scope = adapter._run_idempotency_scope(_bare_request())
+                durable = adapter._run_idempotency_store.status_for_run(scope, run_id)
+                assert durable["status"]["status"] == terminal
+                replay = await cli.post("/v1/runs", json=body, headers=headers)
+                assert replay.status == 202
+                assert await replay.json() == {"run_id": run_id, "status": terminal, "replayed": True}
+    finally:
+        adapter._run_idempotency_store.close()
+        db.close()

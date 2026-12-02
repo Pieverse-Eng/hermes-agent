@@ -642,21 +642,27 @@ def _drop_run_transport(self, run_id: str) -> None:
     _forget_run(self, run_id, self._run_streams, self._run_streams_created)
 
 
-async def _resolve_live_session_id(self, session_id: str) -> str:
+async def _resolve_live_session_id(self, session_id: str, *, strict: bool = False) -> str:
     """Adopt the live compression-continuation tip for a client-addressed session (#98619):
     a /v1/runs run bound to a pre-rotation id would otherwise load a stale history slice and
     write its turn into the closed parent (CompressionSessionClosedError). Same canonical
-    resolution ``/api/sessions/{id}/messages`` reads use; fails open to the original id."""
+    resolution ``/api/sessions/{id}/messages`` reads use; fails open to the original id.
+
+    Pieverse: ``strict`` re-raises a resolver failure instead. A native continuation would
+    otherwise load and extend the pre-compression session whenever its rows are still readable;
+    its caller answers ``503 session_db_unavailable`` before any run or idempotency key exists."""
     db = await self._ensure_session_db_async()
     resolver = getattr(db, "resolve_resume_session_id", None) if db is not None else None
     if not callable(resolver):
         return session_id
     try:
         resolved = await asyncio.to_thread(resolver, session_id)
-        return str(resolved) if resolved else session_id
     except Exception:
+        if strict:
+            raise
         logger.debug("/v1/runs live-session resolve failed for %s", session_id, exc_info=True)
         return session_id
+    return str(resolved) if resolved else session_id
 
 
 async def run_internal_session_turn(self, *, session_id: str, text: str, profile: str,
@@ -861,12 +867,27 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     selected_session_id = session_id or (
         await asyncio.to_thread(self._declared_conversation_session, gateway_session_key)
         if _declared_selected else None)
+    # Pieverse: a native continuation (no caller history of any kind, not a room) loads through one
+    # fail-closed path, and the agent reloads the tip again after its session lease is admitted.
+    # An explicit (even empty) caller history stays authoritative.
+    native_session_continuation = bool(
+        not public_room and selected_session_id and not conversation_history and not previous_response_id
+        and "conversation_history" not in body)
     # A client-addressed id from before a compression rotation must adopt the live tip (#98619):
     # history loads from it, the turn writes to it, and a detached delivery row persisted to it
     # is what the next same-id run consumes below.
     # Pieverse: a room Run never opens the private session DB, so it resolves no continuation tip.
+    # A native continuation fails closed when the tip cannot be resolved (as on main): 503 before
+    # any run state or idempotency key exists, never a turn on the pre-compression session.
     if selected_session_id and not public_room:
-        selected_session_id = await _resolve_live_session_id(self, str(selected_session_id))
+        try:
+            selected_session_id = await _resolve_live_session_id(
+                self, str(selected_session_id), strict=native_session_continuation)
+        except Exception:
+            logger.exception("Native run session could not be resolved")
+            self._run_owners.pop(run_id, None)
+            return _json_error(
+                _openai_error, "Session history unavailable", code="session_db_unavailable", status=503)
     session_id = selected_session_id or run_id
     # History loads for the session the request actually selected — including one resolved from
     # a declared X-Hermes-Session-Key, whose persisted delivery rows must reach the next
@@ -877,12 +898,6 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     # overwrite ``conversation_history``: a caller-supplied history is authoritative for this
     # turn, never consumes the SessionDB delivery row, and is denied on the same contract.
     session_history_delivery = not previous_response_id and not conversation_history
-    # Pieverse: a native continuation (no caller history of any kind, not a room) loads through one
-    # fail-closed path, and the agent reloads the tip again after its session lease is admitted.
-    # An explicit (even empty) caller history stays authoritative.
-    native_session_continuation = bool(
-        not public_room and selected_session_id and not conversation_history and not previous_response_id
-        and "conversation_history" not in body)
     if native_session_continuation:
         db = await self._ensure_session_db_async()
         if db is None:
@@ -946,18 +961,18 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
         native_session_continuation=native_session_continuation,
         interaction_context=interaction_context, publication_ack=publication_ack,
         host_tool_names=host_tool_names, room_memory_ids=room_memory_ids)
-    self._activate_admitted_request()
     # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
     # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
     # receipt drives this run's status, so `peer run` keeps its run_id and `peer status` still works.
     # Pieverse: a room Run is never a Bot Chat turn and never opens the private session DB.
-    admitted = (await self._admit_to_live_bot_chat(session_id, user_message, turn_author)
-                if selected_session_id and not public_room else None)
-    if admitted is not None:
-        task = self._active_run_tasks[run_id] = asyncio.create_task(
-            _execute_run_via_live_owner(self, launch, *admitted, _api_server=_api_server))
-    else:
-        task = self._active_run_tasks[run_id] = asyncio.create_task(_execute_run(self, launch, _api_server=_api_server))
+    # The pending-request reservation passes to the run's tracked task with no await in between
+    # (as on main): the handoff wait runs inside that task, so the drain and the concurrency cap
+    # count it, and /stop, shutdown and handoff failures terminalize the run.
+    run_coro = (_execute_run_after_live_handoff(self, launch, _api_server=_api_server)
+                if selected_session_id and not public_room else
+                _execute_run(self, launch, _api_server=_api_server))
+    self._activate_admitted_request()
+    task = self._active_run_tasks[run_id] = asyncio.create_task(run_coro)
     with suppress(TypeError):
         self._background_tasks.add(task)  # tracked for shutdown drain
     if hasattr(task, "add_done_callback"):
@@ -1103,6 +1118,50 @@ def _make_approval_notify(self, run: _RunLaunch, *, _api_server) -> Callable[[Di
             loop.call_soon_threadsafe(q.put_nowait, event)
 
     return _approval_notify
+
+
+def _finish_undispatched_run(self, run: _RunLaunch, status: str, **fields: Any) -> None:
+    """Terminal status/event for a run that ended before an executor took it, then the SSE
+    sentinel and live-state retirement that executor's ``finally`` would have done."""
+    run_id = run.run_id
+    if run_id in self._shutdown_interrupted_run_ids:
+        # Shutdown already published "interrupted"; the cancel that follows keeps it.
+        status, fields = "interrupted", {"error": "Gateway shutdown interrupted the run."}
+    self._set_run_status(run_id, status, **fields, last_event=f"run.{status}")
+    with suppress(Exception):
+        run.put_event(_run_event(run_id, f"run.{status}", **fields))
+    with suppress(Exception):
+        run.put_event(None)  # sentinel: close the SSE stream
+    _retire_live_run(self, run_id)
+
+
+async def _execute_run_after_live_handoff(self, run: _RunLaunch, *, _api_server) -> None:
+    """Offer a selected session's turn to the Desktop that holds its Bot Chat live, then drive
+    the run through that owner's receipt or execute it here.
+
+    Pieverse: this is the run's own tracked task, so the handoff wait is active work for the
+    shutdown drain and the concurrency cap, and a run whose handoff is cancelled (shutdown) or
+    fails ends terminal instead of staying ``queued`` with no task to finish it."""
+    run_id = run.run_id
+    admitted = None
+    # A stop or shutdown that landed before this first tick hands nothing to the Desktop;
+    # _execute_run publishes the terminal state for both.
+    if run_id not in self._stopping_run_ids and run_id not in self._shutdown_interrupted_run_ids:
+        try:
+            admitted = await self._admit_to_live_bot_chat(run.session_id, run.user_message, run.turn_author)
+        except asyncio.CancelledError:
+            _finish_undispatched_run(self, run, "cancelled")
+            raise
+        except Exception as exc:
+            logger.exception("[api_server] run %s live Bot Chat handoff failed", run_id)
+            _finish_undispatched_run(self, run, "failed", error=_api_server._redact_api_error_text(exc))
+            return
+    if admitted is None:
+        await _execute_run(self, run, _api_server=_api_server)
+    elif run_id in self._shutdown_interrupted_run_ids:
+        _finish_undispatched_run(self, run, "interrupted")
+    else:
+        await _execute_run_via_live_owner(self, run, *admitted, _api_server=_api_server)
 
 
 async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: Dict[str, Any], *, _api_server) -> None:
