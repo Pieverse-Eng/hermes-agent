@@ -5316,7 +5316,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         from tools.registry import registry
         if "api_host_tools" not in _get_platform_tools(_load_gateway_config(), "api_server"):
             return []
-        return sorted(name for name, entry in registry._tools.items() if entry.toolset == "api_host_tools")
+        # Plugins register into the active profile's overlay, not the global table.
+        return registry.get_tool_names_for_toolset("api_host_tools")
 
     def _validate_host_tools(self, names):
         if not self._expected_api_key() or not set(names) <= set(self._available_host_tools()):

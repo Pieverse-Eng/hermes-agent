@@ -238,3 +238,27 @@ def test_publication_proxy_has_its_own_opt_in_and_budget_without_exposing_an_age
     assert expired.call('__publish_current_message', {})['error']['code'] == 'HOST_CALL_UNKNOWN'
     broker.close()
     assert broker.call('__publish_current_message', {})['error']['code'] == 'HOST_CALL_CANCELLED'
+
+
+@pytest.mark.asyncio
+async def test_capabilities_advertise_host_tools_registered_by_a_loaded_plugin(tmp_path, monkeypatch):
+    # A plugin registers into its profile's registry overlay, never the process-global
+    # table; reading only the global table advertised no host tools to the platform.
+    from hermes_cli.plugins import PluginManager
+    from tests.hermes_cli.test_plugins import _make_plugin_dir
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("hermes_cli.tools_config._get_platform_tools", lambda *a: ["api_host_tools"])
+    _make_plugin_dir(tmp_path / "plugins", "host", register_body=(
+        "ctx.register_tool(name='plugin_host_read', toolset='api_host_tools', "
+        "schema={'name': 'plugin_host_read', 'parameters': {'type': 'object', 'properties': {}}}, "
+        "handler=lambda args, **kw: '{}')"))
+    manager = PluginManager()
+    monkeypatch.setattr("hermes_cli.plugins._plugin_manager", manager)
+    manager.discover_and_load()
+    try:
+        assert "plugin_host_read" not in registry._tools
+        async with TestClient(TestServer(_interactive_app(_make_adapter("test-key")))) as client:
+            caps = await (await client.get("/v1/capabilities", headers={"Authorization": "Bearer test-key"})).json()
+        assert caps["features"]["host_tool_names"] == ["plugin_host_read"]
+    finally:
+        registry.deregister("plugin_host_read", scope=registry.current_scope_key())
