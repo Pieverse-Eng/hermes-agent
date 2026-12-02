@@ -258,11 +258,15 @@ def test_guard_api_server_without_the_bridge_stays_unattended(api_server_run, mo
     assert res["approved"] is False and "approvals.unattended_mode" in res["message"]
 
 
+@pytest.mark.parametrize("interactive", [False, True], ids=["ask-only", "inherited-interactive"])
 @pytest.mark.parametrize("mode", ["manual", "smart"])
-def test_guard_api_server_ask_flag_without_a_session_bridge_stays_unattended(api_server_run, monkeypatch, mode):
-    """The gateway sets HERMES_EXEC_ASK for the whole process, but a synchronous Session Chat turn
-    registers no approval callback: unattended_mode (default deny) still decides, even when smart
-    approval would approve."""
+def test_guard_api_server_ask_flag_without_a_session_bridge_stays_unattended(
+        api_server_run, monkeypatch, mode, interactive):
+    """The gateway sets HERMES_EXEC_ASK for the whole process (and a process may inherit
+    HERMES_INTERACTIVE), but a synchronous Session Chat turn registers no approval callback:
+    unattended_mode (default deny) still decides, even when smart approval would approve."""
+    if interactive:
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: mode)
     monkeypatch.setattr(approval_smart, "_smart_approve", lambda c, d: "approve")
     res = A.check_execute_code_guard("import os", "local")
