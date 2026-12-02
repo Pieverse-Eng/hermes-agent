@@ -159,10 +159,11 @@ def test_direct_invocation_cannot_bypass_room_policy_or_enter_private_sources(to
 
 def test_owner_prompt_sources_and_hooks_never_enter_a_room(monkeypatch):
     from agent.system_prompt import build_system_prompt_parts
-    from hermes_cli.plugins import PluginContext, PluginManager
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
     private = Mock(return_value="PRIVATE_HOOK_SENTINEL")
     manager = PluginManager()
-    ctx = PluginContext(SimpleNamespace(name="private-fixture"), manager)
+    ctx = PluginContext(PluginManifest(name="private-fixture", key="private-fixture", source="user"),
+                        manager)
     ctx.register_hook("pre_llm_call", private)
     ctx.register_middleware("llm_request", private)
     def private_execution(request, next_call, **kwargs):

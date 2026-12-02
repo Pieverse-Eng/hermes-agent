@@ -1,7 +1,12 @@
 # Pieverse Harness
 
-This fork is based on upstream Hermes Agent commit
-`863e31318553cda8ad61df681d08175364d4164b`.
+The 0.21.5 refresh targets upstream commit
+`130b8f2c5dbca93a81aa396dd2ba44420d78f6f0`. It carries the hosted overlay of
+Pieverse `f314d182f410ae5d7f1786745c17e58a1ec79a70`, re-ported onto upstream's
+module layout (where upstream split a module, each Pieverse change lives in the
+module that now owns the code). The serving 0.20.0 fork was based on
+`863e31318553cda8ad61df681d08175364d4164b`. Platform pins a new revision only
+after its candidate image passes the hosted compatibility gates.
 
 The Pieverse harness is intentionally limited to hosted-platform integration:
 

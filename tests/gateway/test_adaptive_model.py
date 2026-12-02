@@ -403,7 +403,7 @@ def test_resolution_rejects_every_auto_alias(alias):
 
 
 def test_native_turn_seam_resolves_before_route_and_disables_fallback(monkeypatch):
-    from gateway.run import TurnRunner
+    from gateway.run_turn_runner import TurnRunner
 
     events = []
     runner = SimpleNamespace(
@@ -441,7 +441,7 @@ def test_native_turn_seam_resolves_before_route_and_disables_fallback(monkeypatc
 
 
 def test_native_turn_seam_fixed_model_bypasses_policy(monkeypatch):
-    from gateway.run import TurnRunner
+    from gateway.run_turn_runner import TurnRunner
 
     runner = SimpleNamespace(
         session_store=_MetadataStore(),
@@ -465,7 +465,7 @@ def test_native_turn_seam_fixed_model_bypasses_policy(monkeypatch):
 
 
 def test_adaptive_cache_rejects_active_cooldown_fallback_identity():
-    from gateway.run import TurnRunner
+    from gateway.run_turn_runner import TurnRunner
 
     selected_route = {
         "model": "selected-model",
@@ -491,7 +491,7 @@ def test_adaptive_cache_rejects_active_cooldown_fallback_identity():
 def test_interrupted_continuation_reuses_latched_snapshot_at_native_route_seam(
     monkeypatch,
 ):
-    from gateway.run import TurnRunner
+    from gateway.run_turn_runner import TurnRunner
 
     snapshot = {
         "request": {"taskId": "hermes:session-1:first"},
@@ -525,7 +525,7 @@ def test_interrupted_continuation_reuses_latched_snapshot_at_native_route_seam(
 
 
 def test_native_followup_only_pins_snapshot_for_interrupted_recursion():
-    from gateway.run import TurnRunner
+    from gateway.run_turn_runner import TurnRunner
 
     snapshot = {"decision": {"model": "selected-model"}}
     ctx = _ctx(adaptive_snapshot=snapshot)

@@ -3,8 +3,14 @@ import asyncio
 from unittest.mock import patch
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from types import SimpleNamespace
 from tests.gateway.test_api_server_runs import _make_adapter, _create_runs_app
 from hermes_state import SessionDB
+
+
+def _bare_request():
+    """Stand-in for an unprefixed bearer request (no room grant) when deriving a run scope."""
+    return SimpleNamespace(headers={})
 
 async def settle(adapter, run_id):
     task = adapter._active_run_tasks.get(run_id)
@@ -117,12 +123,11 @@ async def test_completed_events_reconnect_and_resume_cursor():
 @pytest.mark.asyncio
 async def test_restart_pending_run_is_interrupted_and_never_dispatched(tmp_path):
     from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
-    from types import SimpleNamespace
     adapter = _make_adapter()
     adapter._run_idempotency_store.close()
     path = str(tmp_path / "runs.db")
     store = RunIdempotencyStore(path)
-    request = SimpleNamespace()
+    request = _bare_request()
     scope = adapter._run_idempotency_scope(request)
     store.reserve(scope, "key", "fingerprint", "run_old", {"run_id": "run_old", "status": "running"}, owner_pid=0)
     store.close()
@@ -137,7 +142,8 @@ async def test_restart_pending_run_is_interrupted_and_never_dispatched(tmp_path)
 
 def test_stale_approval_id_cannot_approve_next_request():
     from tools import approval
-    entry = approval._ApprovalEntry({"command": "dangerous"})
+    from tools.approval_gateway_wait import _ApprovalEntry
+    entry = _ApprovalEntry({"command": "dangerous"})
     approval._gateway_queues["native-test"] = [entry]
     try:
         assert approval.resolve_gateway_approval("native-test", "once", request_id="stale") == 0
@@ -268,7 +274,7 @@ async def test_polling_foreign_run_refreshes_durable_completion(tmp_path):
     path = str(tmp_path / "runs.db")
     adapter._run_idempotency_store = RunIdempotencyStore(path)
     writer = RunIdempotencyStore(path)
-    scope = adapter._run_idempotency_scope(None)
+    scope = adapter._run_idempotency_scope(_bare_request())
     writer.reserve(scope, "foreign", "payload", "run_foreign", {"run_id": "run_foreign", "status": "running"},
                    owner_pid=os.getpid(), owner_started=get_process_start_time(os.getpid()) or 0)
     try:
@@ -292,7 +298,7 @@ async def test_polling_foreign_run_detects_owner_death_after_first_read(tmp_path
     adapter = _make_adapter()
     adapter._run_idempotency_store.close()
     adapter._run_idempotency_store = RunIdempotencyStore(str(tmp_path / "runs.db"))
-    scope = adapter._run_idempotency_scope(None)
+    scope = adapter._run_idempotency_scope(_bare_request())
     adapter._run_idempotency_store.reserve(scope, "foreign", "payload", "run_foreign", {"run_id": "run_foreign", "status": "running"},
         owner_pid=owner.pid, owner_started=get_process_start_time(owner.pid) or 0)
     try:
@@ -310,7 +316,7 @@ async def test_polling_foreign_run_detects_owner_death_after_first_read(tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize("history_source", ["explicit", "explicit_empty", "response", "native"])
 async def test_real_agent_preserves_caller_context_and_reloads_native_after_admission(tmp_path, monkeypatch, history_source):
-    from tests.run_agent.test_cross_process_turn_lease import _agent_with_db
+    from tests.agent.test_cross_process_turn_lease import _agent_with_db
     db = SessionDB(tmp_path / "state.db")
     db.create_session("chat", "api_server")
     db.append_message("chat", "user", "persisted context")
@@ -341,7 +347,9 @@ async def test_real_agent_preserves_caller_context_and_reloads_native_after_admi
             response = await cli.post("/v1/runs", json=payload)
             assert response.status == 202
             await settle(adapter, (await response.json())["run_id"])
-        expected = db.get_messages_as_conversation("chat", repair_alternation=True) if history_source == "native" else caller_history
+        # The native reload is upstream's post-admission reload, which carries durable ``_row_id``s.
+        expected = db.get_messages_as_conversation(
+            "chat", repair_alternation=True, include_row_ids=True) if history_source == "native" else caller_history
         assert observed == [expected]
     finally:
         db.close()
@@ -349,7 +357,7 @@ async def test_real_agent_preserves_caller_context_and_reloads_native_after_admi
 @pytest.mark.asyncio
 async def test_real_agent_lease_loss_is_interrupted_in_status_events_and_retry(tmp_path, monkeypatch):
     import threading
-    from tests.run_agent.test_cross_process_turn_lease import _agent_with_db
+    from tests.agent.test_cross_process_turn_lease import _agent_with_db
     db = SessionDB(tmp_path / "state.db")
     successor = SessionDB(tmp_path / "state.db")
     db.create_session("chat", "api_server")
@@ -361,7 +369,8 @@ async def test_real_agent_lease_loss_is_interrupted_in_status_events_and_retry(t
         agent = _agent_with_db(db, session_id=kwargs["session_id"], platform="api_server")
         agent.session_prompt_tokens = agent.session_completion_tokens = agent.session_total_tokens = 0
         agent._session_turn_lease_refresh_interval = 0.01
-        def interrupt(message=None, hard_cancel=False):
+        # Upstream's lease refresher also passes ``tool_reason``.
+        def interrupt(message=None, hard_cancel=False, **_kwargs):
             agent._interrupt_requested = True
             agent._interrupt_message = message
             interrupted.set()
@@ -393,7 +402,7 @@ async def test_real_agent_lease_loss_is_interrupted_in_status_events_and_retry(t
             replay = await (await cli.post("/v1/runs", json=payload, headers=headers)).json()
             assert replay["run_id"] == run_id
             assert replay["status"] == "interrupted"
-            durable = adapter._run_idempotency_store.status_for_run(adapter._run_idempotency_scope(None), run_id)
+            durable = adapter._run_idempotency_store.status_for_run(adapter._run_idempotency_scope(_bare_request()), run_id)
             assert durable["status"]["status"] == "interrupted"
     finally:
         successor.release_session_turn_lease("chat", "successor")
@@ -404,7 +413,7 @@ async def test_real_agent_lease_loss_is_interrupted_in_status_events_and_retry(t
 @pytest.mark.asyncio
 async def test_final_fenced_flush_cannot_complete_native_run(tmp_path, monkeypatch):
     """Lease takeover at final persist must reach HTTP/events/durable retry."""
-    from tests.run_agent.test_cross_process_turn_lease import _live_agent
+    from tests.agent.test_cross_process_turn_lease import _live_agent
 
     db = SessionDB(tmp_path / "state.db")
     successor = SessionDB(tmp_path / "state.db")
@@ -449,7 +458,7 @@ async def test_final_fenced_flush_cannot_complete_native_run(tmp_path, monkeypat
             replay = await (await cli.post("/v1/runs", json=payload, headers=headers)).json()
             assert replay["run_id"] == run_id
             assert replay["status"] == "failed"
-            durable = adapter._run_idempotency_store.status_for_run(adapter._run_idempotency_scope(None), run_id)
+            durable = adapter._run_idempotency_store.status_for_run(adapter._run_idempotency_scope(_bare_request()), run_id)
             assert durable["status"]["status"] == "failed"
             successor.release_session_turn_lease("chat", "successor")
             followup = await cli.post("/v1/runs", json={"input": "followup", "session_id": "chat"})
@@ -471,7 +480,7 @@ def test_owner_finishing_while_status_is_checked_keeps_completed_output(tmp_path
     adapter._run_idempotency_store.close()
     adapter._run_idempotency_store = RunIdempotencyStore(str(tmp_path / 'runs.db'))
     writer = RunIdempotencyStore(str(tmp_path / 'runs.db'))
-    scope = adapter._run_idempotency_scope(None)
+    scope = adapter._run_idempotency_scope(_bare_request())
     writer.reserve(scope, 'key', 'fingerprint', 'run_old', {'run_id': 'run_old', 'status': 'running'}, owner_pid=123456, owner_started=0)
     def owner_exits_after_snapshot(pid):
         # Owner commits its successful terminal result and then exits between
@@ -480,7 +489,7 @@ def test_owner_finishing_while_status_is_checked_keeps_completed_output(tmp_path
         return False
     monkeypatch.setattr('gateway.status._pid_exists', owner_exits_after_snapshot)
     try:
-        status = adapter._durable_run_status(None, 'run_old')
+        status = adapter._durable_run_status(_bare_request(), 'run_old')
         durable = writer.status_for_run(scope, 'run_old')['status']
         assert status['status'] == 'completed'
         assert durable['output'] == 'saved result'
@@ -498,13 +507,126 @@ def test_owner_finishing_while_status_is_checked_keeps_completed_output(tmp_path
     ],
 )
 async def test_runs_default_to_configured_system_prompt(body, expected):
-    from types import SimpleNamespace
+    from gateway.run import GatewayRunner
     adapter = _make_adapter()
-    runner = SimpleNamespace(_ephemeral_system_prompt="Platform rules")
-    with patch("gateway.run._gateway_runner_ref", lambda: runner), \
+    # The configured prompt resolves from the request's profile on every call, as channels do.
+    with patch.object(GatewayRunner, "_load_ephemeral_system_prompt", return_value="Platform rules"), \
             patch.object(adapter, "_create_agent", return_value=RecordingAgent()) as create_agent:
         async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
             response = await cli.post("/v1/runs", json=body)
             assert response.status == 202
             await settle(adapter, (await response.json())["run_id"])
     assert create_agent.call_args.kwargs["ephemeral_system_prompt"] == expected
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_resume_tip_refuses_native_run_without_consuming_key(tmp_path):
+    """A native continuation whose compression tip cannot be resolved must not run on the
+    pre-compression session just because its rows are still readable (as on main): 503, no run
+    state, and the Idempotency-Key admits the retry once the session DB answers again."""
+    from tests.gateway.test_api_server_runs import _use_idempotency_db
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("chat", "api_server")
+    db.append_message("chat", "user", "still readable")
+    adapter = _make_adapter()
+    adapter._session_db = db
+    _use_idempotency_db(adapter, tmp_path / "idem.db")
+    agent = RecordingAgent()
+    body, headers = {"input": "continue", "session_id": "chat"}, {"Idempotency-Key": "resume-turn"}
+    try:
+        with patch.object(adapter, "_create_agent", return_value=agent):
+            async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+                with patch.object(db, "resolve_resume_session_id", side_effect=RuntimeError("database is locked")):
+                    refused = await cli.post("/v1/runs", json=body, headers=headers)
+                assert refused.status == 503
+                assert (await refused.json())["error"]["code"] == "session_db_unavailable"
+                assert (adapter._run_statuses, adapter._active_run_tasks, adapter._run_owners) == ({}, {}, {})
+                assert adapter.active_agent_work_count() == 0 and agent.histories == []
+                retried = await cli.post("/v1/runs", json=body, headers=headers)
+                assert retried.status == 202
+                accepted = await retried.json()
+                assert accepted["replayed"] is False
+                await settle(adapter, accepted["run_id"])
+        assert agent.histories == [db.get_messages_as_conversation("chat")]
+    finally:
+        adapter._run_idempotency_store.close()
+        db.close()
+
+
+class _HeldHandoff:
+    """Stands in for the live Bot Chat handoff and parks it until the test releases it."""
+
+    def __init__(self):
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+        self.outcome = None  # None: no live owner, the run executes here
+
+    async def __call__(self, session_id, message, author, *, gate=None):
+        self.entered.set()
+        await self.release.wait()
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ending", "terminal"),
+    [("stop", "cancelled"), ("cancel", "cancelled"), ("shutdown", "interrupted"), ("error", "failed")],
+)
+async def test_pending_live_handoff_is_tracked_work_and_always_ends_the_run(tmp_path, ending, terminal):
+    """The live Bot Chat handoff runs inside the run's tracked task (main registers that task with
+    no await after admission): while it waits the drain sees active work, and /stop, a task cancel,
+    gateway shutdown or a failing handoff each end the run terminal, never ``queued`` without a
+    task, with the accounting released and the Idempotency-Key replaying that terminal state."""
+    from tests.gateway.test_api_server_runs import _use_idempotency_db
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("chat", "api_server")
+    adapter = _make_adapter()
+    adapter._session_db = db
+    _use_idempotency_db(adapter, tmp_path / "idem.db")
+    handoff = _HeldHandoff()
+    body, headers = {"input": "continue", "session_id": "chat"}, {"Idempotency-Key": f"held-{ending}"}
+    try:
+        with patch.object(adapter, "_admit_to_live_bot_chat", handoff), \
+                patch.object(adapter, "_create_agent") as create_agent:
+            async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+                # Admission answers without waiting for the handoff it hands to the run's task.
+                response = await asyncio.wait_for(cli.post("/v1/runs", json=body, headers=headers), 5)
+                assert response.status == 202
+                run_id = (await response.json())["run_id"]
+                await asyncio.wait_for(handoff.entered.wait(), 5)
+                task = adapter._active_run_tasks[run_id]
+                assert adapter._pending_agent_requests == 0
+                assert adapter.active_agent_work_count() == 1, "the drain and the cap must see the wait"
+                assert adapter._run_statuses[run_id]["status"] == "queued"
+                if ending == "stop":
+                    assert (await cli.post(f"/v1/runs/{run_id}/stop")).status == 200
+                    handoff.release.set()
+                elif ending == "cancel":
+                    task.cancel()
+                elif ending == "shutdown":
+                    adapter.interrupt_active_runs("gateway shutdown")
+                    task.cancel()
+                else:
+                    handoff.outcome = RuntimeError("mailbox unreadable")
+                    handoff.release.set()
+                done, _ = await asyncio.wait({task}, timeout=5)
+                assert task in done
+                status = adapter._run_statuses[run_id]
+                assert status["status"] == terminal, status
+                if ending == "error":
+                    assert "mailbox unreadable" in status["error"]
+                assert run_id not in adapter._active_run_tasks
+                assert adapter.active_agent_work_count() == 0 and adapter._pending_agent_requests == 0
+                create_agent.assert_not_called()
+                events = [event for _, event in adapter._run_streams[run_id].backlog]
+                assert events[-1] is None and events[-2]["event"] == f"run.{terminal}"
+                scope = adapter._run_idempotency_scope(_bare_request())
+                durable = adapter._run_idempotency_store.status_for_run(scope, run_id)
+                assert durable["status"]["status"] == terminal
+                replay = await cli.post("/v1/runs", json=body, headers=headers)
+                assert replay.status == 202
+                assert await replay.json() == {"run_id": run_id, "status": terminal, "replayed": True}
+    finally:
+        adapter._run_idempotency_store.close()
+        db.close()

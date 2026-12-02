@@ -158,5 +158,3 @@ def call_current_host_tool(name, arguments):
         delivered = send_current_message(message.get("text", ""), message.get("reply_markup"), publication.get("metadata"), _message_id=publication.get("messageId"))
         result = {**result, "publication": {"status": "registered" if delivered.get("success") else "unconfirmed", "messageId": publication.get("messageId"), "receipt": delivered.get("publication")}}
     return result
-
-

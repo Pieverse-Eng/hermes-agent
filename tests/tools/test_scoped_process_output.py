@@ -93,7 +93,7 @@ def test_output_scopes_do_not_affect_an_unscoped_process():
 
 def test_foreground_overflow_spills_only_redacted_output(tmp_path):
     from agent.output_redaction import secret_output_scope
-    from tools.environments.base import _BoundedOutputCollector
+    from tools.environments.base_output import _BoundedOutputCollector
 
     spill = tmp_path / 'overflow.log'
     with secret_output_scope(['opaque-secret']):
@@ -140,12 +140,14 @@ print('stderr:' + value, file=sys.stderr)
     try:
         with secret_output_scope([secret]):
             result = json.loads(execute_code(code, enabled_tools=[]))
-        assert result['status'] == ('error' if exit_code else 'success')
-        assert result['exit_code'] == exit_code
-        expected = 'stdout:[REDACTED]\n{"message": "[REDACTED]"}\n'
-        if exit_code:
-            expected += '\n--- stderr ---\nstderr:[REDACTED]\n'
-            assert result['error'] == 'stderr:[REDACTED]\n'
+        # execute_code runs in upstream's persistent session kernel: sys.exit(n) deliberately
+        # ends the kernel (for any n) instead of failing the cell, and the cell's stderr always
+        # rides in the output under one marker. Redaction must cover every stream either way.
+        assert result['status'] == 'success'
+        assert result['exit_code'] == 0
+        assert result['kernel']['ended'] is True
+        expected = ('stdout:[REDACTED]\n{"message": "[REDACTED]"}\n'
+                    '\n--- stderr ---\nstderr:[REDACTED]\n')
         assert result['output'] == expected
         assert secret not in json.dumps(result, ensure_ascii=False)
         assert secret not in str(result)
