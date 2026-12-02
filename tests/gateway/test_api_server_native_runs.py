@@ -560,7 +560,7 @@ class _HeldHandoff:
         self.entered, self.release = asyncio.Event(), asyncio.Event()
         self.outcome = None  # None: no live owner, the run executes here
 
-    async def __call__(self, session_id, message, author):
+    async def __call__(self, session_id, message, author, *, gate=None):
         self.entered.set()
         await self.release.wait()
         if isinstance(self.outcome, Exception):

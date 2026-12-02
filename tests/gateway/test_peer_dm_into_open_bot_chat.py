@@ -272,11 +272,155 @@ async def test_a_peer_run_into_an_open_bot_chat_is_driven_by_its_owners_receipt(
             assert status["reason"] == expected[1] and "429" in status["error"]
         else:
             assert status["interrupted"] is True and status["completed"] is False
+            # The stop took the unclaimed turn back: the open chat can no longer pick it up.
+            assert (record["status"], record["reason"]) == ("cancelled", "withdrawn")
+            assert mailbox.claim_pending_delivery(home, mailbox.find_canonical_live_owner(home)) is None
         assert run_id not in adapter._active_run_tasks, "the run retired like an executor-backed one"
     finally:
         lease.release()
         db.close()
 
+
+
+def _open_bot_chat(tmp_path, monkeypatch):
+    """A canonical Bot Chat that a Desktop holds open as an advertised delivery consumer."""
+    home = tmp_path.resolve()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    db = SessionDB(home / "state.db")
+    db.create_session("bot-chat", "desktop")
+    db.set_session_title("bot-chat", "Bot Chat")
+    from hermes_cli.active_sessions import try_acquire_active_session
+    lease, refusal = try_acquire_active_session(
+        session_id="bot-chat", surface="desktop", config={}, registry_home=home, track_liveness=True,
+        metadata={"live_session_id": "live-1", "bot_live_delivery_consumer": True})
+    assert lease is not None and refusal is None
+    return home, db, lease
+
+
+def _no_agent(**_kwargs):
+    raise AssertionError("a turn aimed at the open Bot Chat must not also run here")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ending", "terminal"), [("stop", "cancelled"), ("shutdown", "interrupted")])
+async def test_a_stop_before_the_mailbox_write_keeps_the_turn_from_the_open_bot_chat(
+    tmp_path, monkeypatch, ending, terminal
+):
+    """Pieverse: /stop, or shutdown with its task cancel, lands while the handoff is still looking up
+    the live owner. The stop goes first, so the turn is never written and the Desktop has nothing to
+    claim, however late the handoff's worker thread resumes."""
+    from gateway.platforms import api_server_runs as runs_mod
+
+    home, db, lease = _open_bot_chat(tmp_path, monkeypatch)
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    adapter._session_db = db
+    looking_up, resume, decided = threading.Event(), threading.Event(), threading.Event()
+    real_lookup, real_deliver = mailbox.find_canonical_live_owner, runs_mod._LiveHandoff.deliver
+
+    def _held_lookup(profile_home):
+        looking_up.set()
+        resume.wait(5)
+        return real_lookup(profile_home)
+
+    def _deliver(gate, *args):
+        try:
+            return real_deliver(gate, *args)
+        finally:
+            decided.set()
+
+    monkeypatch.setattr(mailbox, "find_canonical_live_owner", _held_lookup)
+    monkeypatch.setattr(runs_mod._LiveHandoff, "deliver", _deliver)
+    try:
+        with patch.object(adapter, "_create_agent", side_effect=_no_agent):
+            async with TestClient(TestServer(_runs_app(adapter))) as cli:
+                resp = await cli.post("/v1/runs", json={"input": "ping", "session_id": "bot-chat", "author": AUTHOR})
+                assert resp.status == 202
+                run_id = (await resp.json())["run_id"]
+                assert await asyncio.to_thread(looking_up.wait, 5)
+                task = adapter._active_run_tasks[run_id]
+                if ending == "stop":
+                    stopped = await cli.post(f"/v1/runs/{run_id}/stop")
+                    assert stopped.status == 200 and (await stopped.json())["status"] == "stopping"
+                else:
+                    adapter.interrupt_active_runs("gateway shutdown")
+                    task.cancel()
+                resume.set()
+                assert await asyncio.to_thread(decided.wait, 5), "the handoff thread never reached the write"
+                done, _ = await asyncio.wait({task}, timeout=5)
+                assert task in done
+                status = await _poll_terminal(cli, run_id, until=(terminal,))
+        assert status["status"] == terminal, status
+        assert "delivered" not in status
+        assert not list((home / "runtime" / "bot_live_delivery").glob("*.json")), "the turn reached the mailbox"
+        assert mailbox.claim_pending_delivery(home, real_lookup(home)) is None
+        assert run_id not in adapter._active_run_tasks and run_id not in adapter._run_live_handoffs
+    finally:
+        resume.set()
+        lease.release()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["stop", "shutdown"])
+async def test_a_turn_the_open_bot_chat_already_claimed_is_reported_as_delivered(tmp_path, monkeypatch, ending):
+    """Pieverse: once the Desktop claimed the turn the mailbox cannot recall it. /stop is refused and
+    the run keeps following the owner's receipt to its reply; shutdown still ends the run
+    ``interrupted``, but its status says the turn was delivered and names the receipt."""
+    home, db, lease = _open_bot_chat(tmp_path, monkeypatch)
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    adapter._session_db = db
+    claimed, settle = threading.Event(), threading.Event()
+
+    def _desktop():
+        owner = mailbox.find_canonical_live_owner(home)
+        for _ in range(250):
+            record = mailbox.claim_pending_delivery(home, owner)
+            if record is not None:
+                claimed.set()
+                settle.wait(10)
+                mailbox.complete_delivery(home, record["delivery_id"], status="settled", reply="pong")
+                return
+            time.sleep(0.02)
+
+    desktop = threading.Thread(target=_desktop, daemon=True)
+    desktop.start()
+    try:
+        with patch.object(adapter, "_create_agent", side_effect=_no_agent):
+            async with TestClient(TestServer(_runs_app(adapter))) as cli:
+                resp = await cli.post("/v1/runs", json={"input": "ping", "session_id": "bot-chat", "author": AUTHOR})
+                assert resp.status == 202
+                run_id = (await resp.json())["run_id"]
+                assert await asyncio.to_thread(claimed.wait, 5)
+                assert (await _poll_terminal(cli, run_id, until=("running",)))["status"] == "running"
+                [ticket] = (home / "runtime" / "bot_live_delivery").glob("*.json")
+                delivered = (True, ticket.stem, "claimed")
+                if ending == "stop":
+                    refused = await cli.post(f"/v1/runs/{run_id}/stop")
+                    assert refused.status == 409
+                    assert (await refused.json())["error"]["code"] == "run_delivered_to_live_owner"
+                    running = await (await cli.get(f"/v1/runs/{run_id}")).json()
+                    assert running["status"] == "running"
+                    assert (running["delivered"], running["delivery_id"], running["delivery_status"]) == delivered
+                    settle.set()
+                    status = await _poll_terminal(cli, run_id)
+                    assert (status["status"], status["output"]) == ("completed", "pong")
+                else:
+                    task = adapter._active_run_tasks[run_id]
+                    adapter.interrupt_active_runs("gateway shutdown")
+                    task.cancel()
+                    done, _ = await asyncio.wait({task}, timeout=5)
+                    assert task in done
+                    status = adapter._run_statuses[run_id]
+                    assert status["status"] == "interrupted", status
+                    assert (status["delivered"], status["delivery_id"], status["delivery_status"]) == delivered
+                    settle.set()
+        desktop.join(5)
+        assert mailbox.read_delivery_result(home, ticket.stem)["status"] == "settled"
+        assert run_id not in adapter._active_run_tasks and run_id not in adapter._run_live_handoffs
+    finally:
+        settle.set()
+        lease.release()
+        db.close()
 
 @pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
 def test_peer_dm_reports_a_turn_queued_in_the_open_bot_chat_as_delivered(monkeypatch, capsys, as_json):

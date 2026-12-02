@@ -263,6 +263,8 @@ def _initialize_run_state(self, *, store_factory) -> None:
     self._run_shutdown_requested_at: Optional[float] = None
     # Pieverse: live host-tool brokers of authenticated runs (run_id -> HostToolBroker).
     self._run_host_tools: Dict[str, Any] = {}
+    # Pieverse: handoff gates of runs offered to a live Bot Chat owner (run_id -> _LiveHandoff).
+    self._run_live_handoffs: Dict[str, "_LiveHandoff"] = {}
     (
         self._run_owners, self._run_streams, self._run_streams_created, self._active_run_agents,
         self._active_run_tasks, self._run_statuses, self._run_approval_sessions,
@@ -635,7 +637,7 @@ def _forget_run(self, run_id: str, *tables) -> None:
 def _retire_live_run(self, run_id: str) -> None:
     """Retire agent/task/approval control state once the executor-backed task is done."""
     _forget_run(self, run_id, self._active_run_agents, self._active_run_tasks, self._run_approval_sessions,
-                self._stopping_run_ids, self._shutdown_interrupted_run_ids)
+                self._stopping_run_ids, self._shutdown_interrupted_run_ids, self._run_live_handoffs)
 
 
 def _drop_run_transport(self, run_id: str) -> None:
@@ -1120,13 +1122,83 @@ def _make_approval_notify(self, run: _RunLaunch, *, _api_server) -> Callable[[Di
     return _approval_notify
 
 
-def _finish_undispatched_run(self, run: _RunLaunch, status: str, **fields: Any) -> None:
+class _LiveHandoff:
+    """Orders one run's live Bot Chat mailbox write against its /stop, task cancel and shutdown.
+
+    Pieverse: the write (``deliver``, on the admission's worker thread) and the stop side
+    (``withdraw``) each hold ``lock`` for their whole step, so exactly one goes first. Stop first:
+    the turn is never written, so no Desktop can claim it. Write first: the stop takes a record
+    that is still ``queued`` back as a ``cancelled`` receipt; a record the owner already claimed
+    stays delivered, and the run reports that delivery instead of a cancellation.
+    """
+
+    def __init__(self, aborted: Callable[[], bool]):
+        self.lock = threading.Lock()
+        self._aborted = aborted  # shutdown marks: written without the lock, read under it
+        self.state = "pending"  # -> "withdrawn" | "local" | "delivered"
+        self.home: Any = None
+        self.record: Optional[Dict[str, Any]] = None
+
+    def run_here(self) -> None:
+        """No live owner takes the turn: the run executes in this process unless already withdrawn."""
+        with self.lock:
+            if self.state == "pending":
+                self.state = "local"
+
+    def deliver(self, home: Any, write: Callable[[], Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Write the turn to the owner's mailbox unless a stop or shutdown went first (then None)."""
+        with self.lock:
+            if self.state == "withdrawn" or self._aborted():
+                self.state = "withdrawn"
+                return None
+            record = write()
+            self.state, self.home, self.record = "delivered", home, record
+            return record
+
+    def withdraw(self) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Stop side, on a worker thread: ``(state, mailbox record)`` once this stop is ordered.
+        A pending write never happens; a delivered record comes back withdrawn if it was still
+        queued, else unchanged (claimed or terminal: the owner has the turn)."""
+        from tools.bot_live_delivery import withdraw_queued_delivery
+        with self.lock:
+            if self.state == "pending":
+                self.state = "withdrawn"
+            if self.state != "delivered":
+                return self.state, None
+            return self.state, withdraw_queued_delivery(self.home, self.record["delivery_id"]) or self.record
+
+
+def _owner_has_turn(record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The mailbox record when a live owner holds (or finished) the run's turn, else None."""
+    return record if record is not None and record["status"] not in ("queued", "cancelled") else None
+
+
+async def _withdraw_after_cancel(withdraw: Callable[[], Optional[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """Run a cancelled run's mailbox withdrawal before it ends. A failure, or a second cancel, only
+    loses the delivery facts: the run still ends terminal."""
+    try:
+        return await asyncio.to_thread(withdraw)
+    except (Exception, asyncio.CancelledError):
+        logger.warning("[api_server] live Bot Chat withdrawal failed", exc_info=True)
+        return None
+
+
+def _delivery_facts(record: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Run-status fields saying a live owner took the turn; it finishes in that chat."""
+    if record is None:
+        return {}
+    return {"delivered": True, "delivery_id": record["delivery_id"], "delivery_status": record["status"]}
+
+
+def _finish_undispatched_run(self, run: _RunLaunch, status: str, *, delivered: Optional[Dict[str, Any]] = None,
+                             **fields: Any) -> None:
     """Terminal status/event for a run that ended before an executor took it, then the SSE
     sentinel and live-state retirement that executor's ``finally`` would have done."""
     run_id = run.run_id
     if run_id in self._shutdown_interrupted_run_ids:
         # Shutdown already published "interrupted"; the cancel that follows keeps it.
         status, fields = "interrupted", {"error": "Gateway shutdown interrupted the run."}
+    fields.update(_delivery_facts(delivered))
     self._set_run_status(run_id, status, **fields, last_event=f"run.{status}")
     with suppress(Exception):
         run.put_event(_run_event(run_id, f"run.{status}", **fields))
@@ -1141,48 +1213,55 @@ async def _execute_run_after_live_handoff(self, run: _RunLaunch, *, _api_server)
 
     Pieverse: this is the run's own tracked task, so the handoff wait is active work for the
     shutdown drain and the concurrency cap, and a run whose handoff is cancelled (shutdown) or
-    fails ends terminal instead of staying ``queued`` with no task to finish it."""
+    fails ends terminal instead of staying ``queued`` with no task to finish it. The run's
+    ``_LiveHandoff`` orders the mailbox write against /stop and shutdown."""
     run_id = run.run_id
-    admitted = None
-    # A stop or shutdown that landed before this first tick hands nothing to the Desktop;
-    # _execute_run publishes the terminal state for both.
-    if run_id not in self._stopping_run_ids and run_id not in self._shutdown_interrupted_run_ids:
-        try:
-            admitted = await self._admit_to_live_bot_chat(run.session_id, run.user_message, run.turn_author)
-        except asyncio.CancelledError:
-            _finish_undispatched_run(self, run, "cancelled")
-            raise
-        except Exception as exc:
-            logger.exception("[api_server] run %s live Bot Chat handoff failed", run_id)
-            _finish_undispatched_run(self, run, "failed", error=_api_server._redact_api_error_text(exc))
-            return
-    if admitted is None:
-        await _execute_run(self, run, _api_server=_api_server)
-    elif run_id in self._shutdown_interrupted_run_ids:
-        _finish_undispatched_run(self, run, "interrupted")
-    else:
+    gate = self._run_live_handoffs[run_id] = _LiveHandoff(
+        lambda: run_id in self._stopping_run_ids or run_id in self._shutdown_interrupted_run_ids)
+    try:
+        admitted = await self._admit_to_live_bot_chat(
+            run.session_id, run.user_message, run.turn_author, gate=gate)
+    except asyncio.CancelledError:
+        # The admission's worker thread outlives the cancel: order it before ending the run, so
+        # it writes nothing afterwards and a record it already wrote is taken back.
+        record = await _withdraw_after_cancel(lambda: gate.withdraw()[1])
+        _finish_undispatched_run(self, run, "cancelled", delivered=_owner_has_turn(record))
+        raise
+    except Exception as exc:
+        logger.exception("[api_server] run %s live Bot Chat handoff failed", run_id)
+        _finish_undispatched_run(self, run, "failed", error=_api_server._redact_api_error_text(exc))
+        return
+    if admitted is not None:
         await _execute_run_via_live_owner(self, run, *admitted, _api_server=_api_server)
+    elif gate.state == "withdrawn":
+        # A stop or shutdown went first: nothing reached the mailbox and nothing runs here.
+        _finish_undispatched_run(self, run, "cancelled")
+    else:
+        await _execute_run(self, run, _api_server=_api_server)
 
 
 async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: Dict[str, Any], *, _api_server) -> None:
     """Drive a run whose turn a live Bot Chat owner is executing, from that owner's mailbox receipt.
 
     The receipt is the only truth about the turn: ``settled`` completes the run with the owner's
-    reply, a failed receipt fails it with the owner's classified reason. ``/stop`` cannot reach the
-    owner's turn — the mailbox has no recall once a record is claimed — so a stop ends this run
-    as ``cancelled`` while the chat finishes on its own; the stop handler already reports that a
-    run without an in-process agent is not interruptible here.
+    reply, a failed receipt fails it with the owner's classified reason.
+
+    Pieverse: ``/stop`` withdraws a record no owner has claimed yet (the run ends ``cancelled``)
+    and refuses one the owner already claimed, since the mailbox has no recall; the run keeps
+    following that receipt. A cancel or shutdown withdraws the same way, and when the owner
+    already had the turn the terminal status says it was delivered.
     """
-    from tools.bot_live_delivery import await_delivery_async
+    from tools.bot_live_delivery import await_delivery_async, withdraw_queued_delivery
 
     run_id = run.run_id
     delivery_id = record["delivery_id"]
 
-    def _finish(status: str, **fields: Any) -> None:
+    def _finish(status: str, *, delivered: Optional[Dict[str, Any]] = None, **fields: Any) -> None:
         if run_id in self._shutdown_interrupted_run_ids:
             # Shutdown already published "interrupted"; the cancel that follows must not
             # rewrite it as a plain "cancelled" (same guard as the native _execute_run).
             status, fields = "interrupted", {"error": "Gateway shutdown interrupted the run."}
+        fields.update(_delivery_facts(delivered))
         self._set_run_status(run_id, status, **fields, last_event=f"run.{status}")
         with suppress(Exception):
             run.put_event(_run_event(run_id, f"run.{status}", **fields))
@@ -1204,7 +1283,8 @@ async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: Dict[
                     error=record.get("error") or f"Bot Chat delivery {record['status']}",
                     **({"reason": record["reason"]} if record.get("reason") else {}))
     except asyncio.CancelledError:
-        _finish("cancelled", completed=False, partial=False, interrupted=True)
+        current = await _withdraw_after_cancel(lambda: withdraw_queued_delivery(home, delivery_id))
+        _finish("cancelled", delivered=_owner_has_turn(current), completed=False, partial=False, interrupted=True)
         raise
     except Exception as exc:
         logger.exception("[api_server] run %s (live Bot Chat) failed", run_id)
@@ -1817,6 +1897,23 @@ async def _handle_stop_run(self, request: "web.Request", *, _api_server) -> "web
         return _json_error(
             _openai_error, f"Run is not active in this gateway process: {run_id}",
             code="run_not_active", status=409)
+    gate = self._run_live_handoffs.get(run_id)
+    if gate is not None:
+        # Pieverse: a run offered to a live Bot Chat owner stops through its handoff gate.
+        state, record = await asyncio.to_thread(gate.withdraw)
+        status = self._run_statuses.get(run_id, status)
+        if status.get("status") in TERMINAL_STATUSES:
+            return web.json_response(status)
+        if _owner_has_turn(record) is not None:
+            self._set_run_status(run_id, str(status.get("status") or "running"), **_delivery_facts(record))
+            return _json_error(
+                _openai_error, f"The live Bot Chat owner already took this run's turn and finishes it there: {run_id}",
+                code="run_delivered_to_live_owner", status=409)
+        if state != "local":
+            self._set_run_status(run_id, "stopping", last_event="run.stopping")
+            self._stopping_run_ids.add(run_id)
+            return web.json_response({"run_id": run_id, "status": "stopping"})
+        agent = self._active_run_agents.get(run_id)
     broker = self._run_host_tools.get(run_id)
     if broker is not None:
         broker.close()

@@ -292,6 +292,27 @@ def complete_delivery(
         return record
 
 
+def withdraw_queued_delivery(profile_home: Path | str, delivery_id: str) -> dict[str, Any] | None:
+    """Pieverse: take back an admission that no owner has claimed yet.
+
+    Under the mailbox lock a ``queued`` record becomes a terminal ``cancelled`` receipt (reason
+    ``withdrawn``), so ``claim_pending_delivery`` can never hand it out. A claimed or terminal
+    record comes back unchanged: its owner already has the turn. An absent one returns None.
+    """
+    key = _delivery_id(delivery_id)
+    if not _root(profile_home).is_dir():
+        return None
+    with _locked(profile_home) as root:
+        path = root / f"{key}.json"
+        record = _read(path)
+        if record is None or record["status"] != "queued":
+            return record
+        record.update(status="cancelled", reply="", error="Withdrawn before the owner claimed it.",
+                      reason="withdrawn", completed_at=time.time_ns())
+        _write(path, record)
+        return record
+
+
 def read_delivery_result(profile_home: Path | str, delivery_id: str) -> dict[str, Any] | None:
     """Read admission/claim/terminal state without waiting or deleting its receipt."""
     return _read(_root(profile_home) / f"{_delivery_id(delivery_id)}.json")

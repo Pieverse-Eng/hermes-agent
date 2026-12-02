@@ -49,6 +49,28 @@ def test_delivery_is_idempotent_fenced_and_permanent(tmp_path, terminal_status):
             assert path.stat().st_mode & 0o077 == 0
 
 
+
+def test_withdrawal_takes_back_only_an_unclaimed_delivery(tmp_path):
+    """Pieverse: a withdrawn queued delivery is a permanent ``cancelled`` receipt no owner can
+    claim; a claimed one stays with its owner, and an unknown id has nothing to withdraw."""
+    from tools import bot_live_delivery as mailbox
+
+    owner = dict(profile_home=str(tmp_path.resolve()), session_id="chat",
+                 lease_id="lease", live_session_id="live")
+    assert mailbox.withdraw_queued_delivery(tmp_path, "c" * 32) is None
+    mailbox.deliver_to_live_owner(tmp_path, owner, "withdrawn", delivery_id="a" * 32)
+    withdrawn = mailbox.withdraw_queued_delivery(tmp_path, "a" * 32)
+    assert (withdrawn["status"], withdrawn["reason"]) == ("cancelled", "withdrawn")
+    assert mailbox.claim_pending_delivery(tmp_path, owner) is None
+    assert mailbox.read_delivery_result(tmp_path, "a" * 32) == withdrawn
+    assert mailbox.withdraw_queued_delivery(tmp_path, "a" * 32) == withdrawn
+    mailbox.deliver_to_live_owner(tmp_path, owner, "claimed", delivery_id="b" * 32)
+    claimed = mailbox.claim_pending_delivery(tmp_path, owner)
+    assert claimed["message"] == "claimed"
+    assert mailbox.withdraw_queued_delivery(tmp_path, "b" * 32) == claimed
+    settled = mailbox.complete_delivery(tmp_path, "b" * 32, status="settled", reply="done")
+    assert settled["reply"] == "done"
+
 def test_fifo_survives_clock_rollback(tmp_path, monkeypatch):
     from tools import bot_live_delivery as mailbox
 

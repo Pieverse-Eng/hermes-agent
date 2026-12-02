@@ -4328,7 +4328,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return "confirmed" if runtime else "accepted"
 
     async def _admit_to_live_bot_chat(
-        self, session_id: str, message: Any, author: Optional[Dict[str, Any]],
+        self, session_id: str, message: Any, author: Optional[Dict[str, Any]], *, gate: Any = None,
     ) -> Optional[Tuple[Path, Dict[str, Any]]]:
         """Admit a turn aimed at the canonical Bot Chat to the Desktop session that holds it live.
 
@@ -4336,21 +4336,25 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         run the turn itself — the session is not the canonical Bot Chat's own lineage, or nobody
         holds that chat. Both peer transports (``/api/sessions/{id}/chat`` for ``peer dm``,
         ``/v1/runs`` for ``peer run``) go through here, so the two lanes cannot drift.
+
+        Pieverse: a ``/v1/runs`` run passes its ``_LiveHandoff`` as ``gate``. The mailbox write then
+        happens only if that run's stop or shutdown has not gone first, and the gate records whether
+        the turn was delivered, withdrawn, or left to run here (None also when withdrawn).
         """
-        if not isinstance(message, str):
+        db = await self._ensure_session_db_async() if isinstance(message, str) else None
+        if db is None and gate is None:
             return None
-        db = await self._ensure_session_db_async()
-        if db is None:
-            return None
-        home = Path(db.db_path).parent
+        home = None if db is None else Path(db.db_path).parent
         from tools.bot_live_delivery import deliver_to_live_owner, find_canonical_live_owner
 
         def _admit() -> Optional[Dict[str, Any]]:
-            owner = find_canonical_live_owner(home)
+            owner = None if home is None else find_canonical_live_owner(home)
             # Only the canonical Bot Chat's own lineage: a peer turn into any other session runs here.
             if owner is None or db.get_compression_tip(session_id) != owner["session_id"]:
-                return None
-            return deliver_to_live_owner(home, owner, message, author=author)
+                return None if gate is None else gate.run_here()
+            if gate is None:
+                return deliver_to_live_owner(home, owner, message, author=author)
+            return gate.deliver(home, lambda: deliver_to_live_owner(home, owner, message, author=author))
 
         record = await asyncio.to_thread(_admit)
         return None if record is None else (home, record)
