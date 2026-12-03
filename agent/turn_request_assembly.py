@@ -195,7 +195,13 @@ def assemble_api_request(
     # Build the request-local cache sections LAST, after every transcript mutation;
     # the canonical tool registry stays undecorated. Marked ``content`` becomes text
     # blocks the whitespace pass skips, so the same row's bytes vary across turns.
+    from tools.execution_scope import bound_host_tools
     tools_for_api = agent.tools
+    host_names = bound_host_tools()
+    if host_names and tools_for_api:
+        # Pins and provider-injected tools have settled. A Run's transient proxies
+        # follow the native schemas and search bridge, including on its first turn.
+        tools_for_api = sorted(tools_for_api, key=lambda t: (t.get("function") or {}).get("name") in host_names)
     if agent._use_prompt_caching and agent.provider != "moa":
         from agent.prompt_caching import envelope_tool_part_cache_markers_supported
 

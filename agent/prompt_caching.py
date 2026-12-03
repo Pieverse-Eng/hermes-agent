@@ -285,7 +285,15 @@ def build_prompt_cache_plan(
         messages[0] = copy.deepcopy(messages[0])
         _apply_system_cache_markers(messages[0], marker, static_system_prefix,
                                     native_anthropic=True, mark_suffix=False, fallback_to_whole=False)
-    planned_tools[-1]["cache_control"] = dict(marker)
+    # A per-Run proxy suffix can disappear on the next request. Cache the
+    # shared native prefix at the same tool on both requests.
+    from tools.execution_scope import bound_host_tools
+    host_names = bound_host_tools()
+    cache_tool = planned_tools[-1]
+    if host_names:
+        cache_tool = next((tool for tool in reversed(planned_tools)
+                           if (tool.get("function") or {}).get("name") not in host_names), cache_tool)
+    cache_tool["cache_control"] = dict(marker)
     for endpoint in _completed_transaction_endpoint_indexes(messages, native_anthropic=True)[-2:]:
         messages[endpoint] = copy.deepcopy(messages[endpoint])
         _apply_cache_marker(messages[endpoint], marker, native_anthropic=True)

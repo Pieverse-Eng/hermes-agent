@@ -3343,25 +3343,24 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     @_require_auth
     async def _handle_capabilities(self, request: "web.Request") -> "web.Response":
         """GET /v1/capabilities — the stable, machine-readable API surface for external UIs."""
+        # Tool selection and availability may refresh provider entitlements over HTTP.
+        return web.json_response(await asyncio.to_thread(self._capabilities_payload))
+
+    def _capabilities_payload(self) -> dict:
         from hermes_cli.plugins import get_plugin_manager
         from gateway.run import _load_gateway_config
+        from gateway.platforms.api_server_search import api_server_search_ready
         from hermes_cli.tools_config import _get_platform_tools
-        from tools.web_tools import search_provider_is_ready
-        from tools.registry import registry
-        from model_tools import _select_tool_names
         from agent.skill_utils import parse_config_string_list
 
         config = _load_gateway_config()
         enabled = _get_platform_tools(config, "api_server")
         disabled = parse_config_string_list((config.get("agent") or {}).get("disabled_toolsets"))
-        selected = _select_tool_names(enabled, disabled, True)
         host_tool_names = self._available_host_tools(enabled)
         plugin_capabilities = get_plugin_manager().api_capabilities(set(host_tool_names))
-        search_ready = ("web_search" in selected and registry.get_toolset_for_tool("web_search") == "web"
-                        and bool(registry.get_definitions({"web_search"}, quiet=True)) and search_provider_is_ready())
 
         from gateway.public_room import ROOM_MEMORY_FEATURE, ROOM_RESEARCH_FEATURE, room_capability
-        return web.json_response({
+        return {
             "object": "hermes.api_server.capabilities", "platform": "hermes-agent",
             "model": self._model_name,
             "auth": {"type": "bearer", "required": bool(self._api_key)},
@@ -3382,7 +3381,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "live_proposal_only": True,
                 "host_tools_v1": True,
                 "instance_tool_extensions_v1": bool(self._expected_api_key()),
-                "web_search_v1": search_ready,
+                "web_search_v1": api_server_search_ready(enabled, disabled),
                 "pawpilot_runtime_v2": True,
                 "squad_room_isolation": (room_capability() if self._public_room_config_supported() else None),
                 # A later policy never changes the declaration above: deployed
@@ -3420,7 +3419,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         "local_vps": "websocket-subprotocol-ticket",
                         "cloud": "authenticated-gateway-rpc"}}},
             "endpoints": {name: {"method": m, "path": p} for name, (m, p) in _CAPABILITY_ENDPOINTS},
-        })
+        }
 
     # -- Browser-extension control (authenticated local/VPS API) ----------------------
 

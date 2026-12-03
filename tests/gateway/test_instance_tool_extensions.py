@@ -1,6 +1,7 @@
 """Owner chats resume native history and bind optional Platform tools to one Run."""
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -86,7 +87,7 @@ async def test_owner_uses_one_native_session_across_host_extensions(tenant_tools
         ToolCall("tool_call", {"calls": [{"name": write, "arguments": {"nonce": "review"}}]}),
         ToolCall("tool_call", {"calls": [{"name": write, "arguments": {"nonce": "refused"}}]}),
         ToolCall("clarify", {"question": "Use the weekly agenda?", "choices": ["Weekly", "Monthly"]}),
-        Text("I checked the quote and agenda."), Text("I remember the note."),
+        Text("I checked the quote and agenda."), Text("I remember the note."), Text("I can check again."),
     ]) as model:
         config = {"platform_toolsets": {"api_server": ["skills", "file", "agenda", "notebook", "api_host_tools", "terminal"]},
                   "mcp_servers": {"agenda": mcp}, "agent": {"disabled_toolsets": ["terminal"]},
@@ -100,11 +101,12 @@ async def test_owner_uses_one_native_session_across_host_extensions(tenant_tools
             flags = (await (await client.get("/v1/capabilities", headers=AUTH)).json())["features"]
             assert flags["instance_tool_extensions_v1"] is True
             assert {quote, report} <= set(flags["host_tool_names"])
-            first = await start(client, *owner_request(session, "Read my note"))
+            first = await start(client, *owner_request(session, "Read my note", host_tools=[report]))
             await settle(adapter, first)
             before = model.main_requests()[0]
             assert {"read_file", "tool_call"} <= tool_names(before)
-            assert not tool_names(before) & {quote, report, "terminal"}
+            assert report in tool_names(before)
+            assert not tool_names(before) & {quote, "terminal"}
             second = await start(client, *owner_request(session, "Check my quote and agenda", host_tools=[quote]))
             async with client.get(f"/v1/runs/{second}/events", headers=AUTH) as stream:
                 request = await next_event(stream, "host_tool.request")
@@ -127,23 +129,26 @@ async def test_owner_uses_one_native_session_across_host_extensions(tenant_tools
                 assert answer.status == 200, await answer.text()
                 await settle(adapter, second)
             extended = model.main_requests()[-1]
-            assert tool_names(extended) == tool_names(before) | {quote}
+            assert tool_names(extended) == (tool_names(before) - {report}) | {quote}
             results = [m["content"] for m in extended["messages"] if m["role"] == "tool"]
             assert any("Weekly inventory" in result for result in results)
             assert any(session in result and "api_server" in result for result in results)
             assert any("fixture-bid" in result for result in results)
             assert any("RW:tenant-agenda:review" in result for result in results)
             assert any("did not approve" in result for result in results)
-            third = await start(client, *owner_request(session, "Recall my note", host_tools=[report]))
+            third = await start(client, *owner_request(session, "Recall my note"))
             await settle(adapter, third)
             last = model.main_requests()[-1]
-            assert tool_names(last) == tool_names(before) | {report}
-            assert [t for t in last["tools"] if t["function"]["name"] != report] == before["tools"]
+            assert tool_names(last) == tool_names(before) - {report}
+            assert before["tools"][:-1] == extended["tools"][:-1] == last["tools"]
             assert [m for m in last["messages"] if m["role"] == "system"] == [
                 m for m in before["messages"] if m["role"] == "system"]
+            rebound = await start(client, *owner_request(session, "Check again", host_tools=[report]))
+            await settle(adapter, rebound)
+            assert model.main_requests()[-1]["tools"] == before["tools"]
         history = adapter._ensure_session_db().get_messages_as_conversation(session)
         assert [m["content"] for m in history if m["role"] == "user"] == [
-            "Read my note", "Check my quote and agenda", "Recall my note"]
+            "Read my note", "Check my quote and agenda", "Recall my note", "Check again"]
         assert [c["arguments"] for c in calls_received(wire, "rw_probe")] == [{"nonce": "review"}]
 
 
@@ -189,17 +194,80 @@ async def test_web_search_feature_tracks_selected_search_provider_and_instance_t
     adapter = _make_adapter("test-key")
     config = {"platform_toolsets": {"api_server": ["web"]}}
     monkeypatch.setattr("gateway.run._load_gateway_config", lambda: config)
-    provider = SimpleNamespace(supports_search=lambda: True, is_available=lambda: False, is_keyless_available=lambda: False)
+    provider = SimpleNamespace(name="selected", supports_search=lambda: True, is_available=lambda: False,
+                               is_keyless_available=lambda: False)
     monkeypatch.setattr("tools.web_tools._get_search_backend", lambda: "selected")
     monkeypatch.setattr("agent.web_search_registry.get_provider", lambda name: provider)
-    monkeypatch.setattr(registry.get_entry("web_search"), "check_fn", lambda: True)
+    # A cold entitlement check can wait on a remote service. Other HTTP requests
+    # must still finish while capability discovery waits for its answer.
+    loop = asyncio.get_running_loop()
+    checking = asyncio.Event()
+    entitlement = threading.Event()
+
+    def check_entitlement():
+        loop.call_soon_threadsafe(checking.set)
+        return entitlement.wait(5)
+
+    monkeypatch.setattr(registry.get_entry("web_search"), "check_fn", check_entitlement)
     async with TestClient(TestServer(_interactive_app(adapter))) as client:
         async def ready():
             features = (await (await client.get("/v1/capabilities", headers=AUTH)).json())["features"]
             assert features["instance_tool_extensions_v1"] is True
             return features["web_search_v1"]
+        provider.is_available = lambda: True
+        pending = asyncio.create_task(ready())
+        try:
+            await asyncio.wait_for(checking.wait(), timeout=15)
+            async with client.get("/health") as health:
+                assert health.status == 200
+        finally:
+            entitlement.set()
+        assert await pending
+        provider.is_available = lambda: False
         assert not await ready()
         provider.is_available = lambda: True
-        assert await ready()
         config["agent"] = {"disabled_toolsets": ["web"]}
         assert not await ready()
+
+
+@pytest.mark.asyncio
+async def test_native_search_feature_requires_codex_credentials_and_the_codex_wire(monkeypatch, tmp_path):
+    from gateway.run import _async_profile_runtime_scope
+    from tools.registry import invalidate_check_fn_cache
+
+    home = tmp_path / "owner-profile"
+    home.mkdir()
+    config = {"platform_toolsets": {"api_server": ["web"]}, "web": {"search_backend": "openai-native"}}
+    (home / "config.yaml").write_text(json.dumps(config))
+    (home / ".env").write_text("BRAVE_SEARCH_API_KEY=fixture-search-key\n")
+    adapter = _make_adapter("test-key")
+    runtime = {"provider": "openai-codex", "api_mode": "codex_responses",
+               "base_url": "https://chatgpt.com/backend-api/codex"}
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs", lambda: runtime)
+    async with _async_profile_runtime_scope(home), TestClient(TestServer(_interactive_app(adapter))) as client:
+        async def ready():
+            response = await client.get("/v1/capabilities", headers=AUTH)
+            return (await response.json())["features"]["web_search_v1"]
+
+        assert not await ready()
+        (home / "auth.json").write_text(json.dumps({
+            "providers": {"openai-codex": {"tokens": {"access_token": "fixture"}}}}))
+        invalidate_check_fn_cache()
+        assert await ready()
+        runtime.update(provider="custom", base_url="https://api.openai.com/v1")
+        assert not await ready()
+        runtime.update(base_url="https://chatgpt.com/backend-api/codex")
+        assert await ready()
+        runtime.update(api_mode="chat_completions")
+        assert not await ready()
+        runtime.update(api_mode="codex_responses")
+        config["tools"] = {"tool_search": {"enabled": "on", "defer": ["web_search"]}}
+        (home / "config.yaml").write_text(json.dumps(config))
+        assert not await ready()
+        config["tools"]["tool_search"]["always_visible_tools"] = ["web_search"]
+        (home / "config.yaml").write_text(json.dumps(config))
+        assert await ready()
+        del config["tools"]["tool_search"]["always_visible_tools"]
+        config["web"]["search_backend"] = "brave-free"
+        (home / "config.yaml").write_text(json.dumps(config))
+        assert await ready()

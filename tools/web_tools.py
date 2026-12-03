@@ -281,16 +281,6 @@ def _resolve_search_provider():
     return provider, None
 
 
-def search_provider_is_ready() -> bool:
-    """Check the provider this search would use, without sending a query."""
-    try:
-        provider, _error = _resolve_search_provider()
-        return _provider_is_ready(provider)
-    except Exception as exc:
-        logger.debug("Web search readiness unavailable: %s", exc)
-        return False
-
-
 def web_search_tool(query: str, limit: int = 5) -> str:
     """Search the web via the configured backend.
 
