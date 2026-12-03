@@ -25,6 +25,8 @@ except ImportError:
     # would reset the already-imported ``web`` to None (500 on POST /v1/runs).
     RequestKey = None  # type: ignore[assignment,misc]
 
+from gateway.owner_chat import OwnerChatBinding, owner_chat_scope, verify_owner_request
+from gateway.owner_chat_attachments import Attachment, AttachmentError, stage_for_turn, turn_message
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
 from gateway.platforms.api_server_tool_payloads import safe_tool_value as _safe_tool_value
@@ -615,6 +617,8 @@ class _RunLaunch:
     publication_ack: bool = False
     host_tool_names: Tuple[str, ...] = ()
     room_memory_ids: Optional[Tuple[str, str]] = None
+    owner_binding: Optional[OwnerChatBinding] = None
+    attachments: tuple[Attachment, ...] = ()
 
     @property
     def approval_session_key(self) -> str:
@@ -795,6 +799,19 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
         except (ValueError, TypeError):
             return _json_error(
                 _openai_error, "Invalid interaction_context", code="invalid_interaction_context", status=400)
+    owner_binding = None
+    if "X-Pip-Owner-Proof" in request.headers or "attachment_ids" in body:
+        if (not self._expected_api_key() or public_room or self._room_grant_token(request)
+                or not idempotency_key or body.get("session_id") != gateway_session_key
+                or not isinstance(body.get("input"), str)
+                or (interaction_context and interaction_context.get("context_id") != idempotency_key)
+                or any(k in body for k in ("conversation_history", "previous_response_id", "hosted_room_dispatch", "_room_execution_policy"))):
+            return _json_error(_openai_error, "Invalid owner chat scope", code="invalid_owner_proof", status=403)
+        try:
+            owner_binding = verify_owner_request(request.headers, request.method, request.raw_path, gateway_session_key,
+                                                  run_key=idempotency_key, body_sha256=hashlib.sha256(await request.read()).hexdigest())
+        except ValueError:
+            return _json_error(_openai_error, "Owner authorization required", code="invalid_owner_proof", status=403)
     publication_ack = body.get("publication_ack", False)
     if not isinstance(publication_ack, bool) or (publication_ack and not self._expected_api_key()):
         return _json_error(_openai_error, "Publication acknowledgements require an authenticated Run",
@@ -818,7 +835,8 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     if idempotency_key:
         idempotency_scope = self._run_idempotency_scope(request)
         idempotency_fingerprint = hashlib.sha256(json.dumps(
-            {"body": body, "gateway_session_key": gateway_session_key or ""},
+            {"body": body, "gateway_session_key": gateway_session_key or "",
+             **({"owner_chat": [owner_binding.owner_id, owner_binding.instance_id]} if owner_binding else {})},
             sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         ).encode()).hexdigest()
     raw_input = body.get("input")
@@ -856,6 +874,18 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
             retention_until=_room_retention_until(request))
         if outcome == "conflict" or (outcome == "reused" and record is not None):
             return _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error)
+    if owner_binding:
+        existing, session_err = await self._get_existing_session_or_404(owner_binding.session_id)
+        if session_err is not None:
+            return session_err
+        if existing.get("source") != "api_server":
+            return _json_error(_openai_error, "Private chat session required", code="invalid_owner_session", status=403)
+    attachments = ()
+    if "attachment_ids" in body:
+        try:
+            attachments = tuple(await asyncio.to_thread(stage_for_turn, owner_binding, body["attachment_ids"]))
+        except AttachmentError as exc:
+            return _json_error(_openai_error, str(exc), code=exc.code, status=exc.status)
     # Enforce concurrency only for a genuinely new run.
     limited = self._concurrency_limited_response()
     if limited is not None:
@@ -971,7 +1001,8 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
         turn_author=turn_author, idempotency_key=idempotency_key,
         native_session_continuation=native_session_continuation,
         interaction_context=interaction_context, publication_ack=publication_ack,
-        host_tool_names=host_tool_names, room_memory_ids=room_memory_ids)
+        host_tool_names=host_tool_names, room_memory_ids=room_memory_ids, owner_binding=owner_binding,
+        attachments=attachments)
     # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
     # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
     # receipt drives this run's status, so `peer run` keeps its run_id and `peer status` still works.
@@ -980,7 +1011,7 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     # (as on main): the handoff wait runs inside that task, so the drain and the concurrency cap
     # count it, and /stop, shutdown and handoff failures terminalize the run.
     run_coro = (_execute_run_after_live_handoff(self, launch, _api_server=_api_server)
-                if selected_session_id and not public_room else
+                if selected_session_id and not public_room and not owner_binding else
                 _execute_run(self, launch, _api_server=_api_server))
     self._activate_admitted_request()
     task = self._active_run_tasks[run_id] = asyncio.create_task(run_coro)
@@ -1100,9 +1131,13 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
             # Passed only when set: a human turn keeps today's call shape.
             if run.turn_author is not None:
                 turn_kwargs["turn_author"] = run.turn_author
-            r = agent.run_conversation(
-                user_message=run.user_message, conversation_history=run.conversation_history,
-                task_id=effective_task_id, **turn_kwargs)
+            if run.attachments:
+                turn_kwargs["persist_user_message"] = run.user_message
+                turn_kwargs["persist_user_display_metadata"]["attachments"] = [a.receipt() for a in run.attachments]
+            with owner_chat_scope(run.owner_binding), turn_message(agent, run.user_message, run.attachments) as message:
+                r = agent.run_conversation(
+                    user_message=message, conversation_history=run.conversation_history,
+                    task_id=effective_task_id, **turn_kwargs)
         finally:
             # Clear ownership now so a later stop can't reap work this run left running.
             _api_server._clear_turn_process_ownership(agent)
@@ -1987,9 +2022,14 @@ async def _handle_stop_run(self, request: "web.Request", *, _api_server) -> "web
 
 async def _sweep_orphaned_runs(self) -> None:
     """Periodically expire transport buffers and terminal status records."""
+    from gateway.owner_chat_attachments import sweep_attachments
+    next_attachment_sweep = time.monotonic() + 3600
     while True:
         await asyncio.sleep(60)
         self._sweep_orphaned_runs_once(time.time())
+        if time.monotonic() >= next_attachment_sweep:
+            await asyncio.to_thread(sweep_attachments)
+            next_attachment_sweep = time.monotonic() + 3600
 
 
 def _sweep_orphaned_runs_once(self, now: Optional[float] = None) -> None:

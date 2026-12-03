@@ -421,13 +421,16 @@ class SessionMessagesMixin:
         return [r for r in reactions if isinstance(r, dict)] if isinstance(reactions, list) else []
 
     def set_message_reaction(self, session_id: str, message_row_id: int, emoji: Optional[str], *,
-                             author: str = "user") -> Optional[List[Dict[str, Any]]]:
+                             author: str = "user", replace: bool = False,
+                             chat_rows_only: bool = False) -> Optional[List[Dict[str, Any]]]:
         """Set (``emoji=None``: clear) *author*'s reaction. Tapback semantics: one per author per message;
         the same emoji again clears, a different one replaces. Returns the list after the write, or
         ``None`` for a row outside the session's visible resume lineage (see ``_reaction_row_query``)."""
         if not session_id or message_row_id is None:
             return None
         sql, params = self._reaction_row_query(session_id, message_row_id)
+        if chat_rows_only:
+            sql += " AND role IN ('user', 'assistant')" + DISPLAY_VISIBLE_SQL
         def _do(conn):
             row = conn.execute(sql, params).fetchone()
             if row is None:
@@ -436,7 +439,9 @@ class SessionMessagesMixin:
             existing = self._reaction_list(meta)
             reactions = [r for r in existing if r.get("author") != author]
             previous = next((r for r in existing if r.get("author") == author), None)
-            if emoji and (previous is None or previous.get("emoji") != emoji):
+            if replace and previous and emoji == previous.get("emoji"):
+                return existing
+            if emoji and (previous is None or replace or previous.get("emoji") != emoji):
                 reactions.append({"emoji": _scrub_surrogates(emoji), "author": author, "at": time.time()})
             if reactions:
                 meta[self.REACTIONS_METADATA_KEY] = reactions
