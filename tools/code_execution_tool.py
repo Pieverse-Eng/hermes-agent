@@ -556,11 +556,6 @@ def _finish_remote_kernel_result(kernel_result: Dict[str, Any], *,
 
 def _sandbox_tools_for(enabled_tools: Optional[List[str]]) -> frozenset:
     """Enabled ∩ SANDBOX_ALLOWED_TOOLS, or every sandbox tool when the intersection is empty."""
-    from tools import pip_personal
-    if pip_personal.active.get():
-        from tools.execution_scope import proposal_available_tools
-        granted = SANDBOX_ALLOWED_TOOLS & proposal_available_tools()
-        return granted if enabled_tools is None else granted.intersection(enabled_tools)
     return frozenset(SANDBOX_ALLOWED_TOOLS & set(enabled_tools or ())) or SANDBOX_ALLOWED_TOOLS
 
 

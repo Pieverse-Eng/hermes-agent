@@ -414,31 +414,22 @@ def charge_public_room_model_request(agent):
         budget.charge_model_request()
 
 @contextmanager
-def proposal_only_scope(enabled: bool, *, host_tools=(), available_tools=None, pip_personal=False):
-    from tools import pip_personal as pip
+def proposal_only_scope(enabled: bool, *, host_tools=(), available_tools=None):
     from tools.registry import registry
     host_names = frozenset(host_tools)
     if any(registry.get_toolset_for_tool(name) != "api_host_tools" for name in host_names):
         raise ValueError("Host tools must be registered in the api_host_tools proxy toolset")
-    if pip_personal:
-        available_tools = frozenset(available_tools or ())
-        native = frozenset(name for name in available_tools if pip.permits_name(name, host_names))
-    else:
-        native = PROPOSAL_ONLY_TOOL_NAMES
-    allowed = native | host_names
+    allowed = PROPOSAL_ONLY_TOOL_NAMES | host_names
     if available_tools is not None:
         allowed &= frozenset(available_tools)
-    token = _policy.set(allowed if enabled or pip_personal else None)
-    personal_token = pip.active.set(pip_personal)
+    token = _policy.set(allowed if enabled else None)
     try:
         yield
     finally:
-        pip.active.reset(personal_token)
         _policy.reset(token)
 
 def is_proposal_only_scope() -> bool:
-    from tools import pip_personal as pip
-    return _public_room.get() is not None or (_policy.get() is not None and not pip.active.get())
+    return _public_room.get() is not None or _policy.get() is not None
 
 def proposal_available_tools():
     allowed = _policy.get()
@@ -467,13 +458,7 @@ def execution_scope_error(name: str):
     elif public_room_only_tool(name):
         return json.dumps({"error": "This tool is available in shared squad rooms only.",
                            "error_type": "public_room_only", "tool": name})
-    from tools import pip_personal as pip
     allowed = _policy.get()
-    if pip.active.get():
-        if pip.permits_call(name, allowed, bound_host_tools()):
-            return None
-        return json.dumps({"error": "This operation is outside the personal PIP tool permissions.",
-                           "error_type": "pip_personal_scope", "tool": name})
     if allowed is not None and name not in allowed:
         return json.dumps({"error": "This proposal-only conversation cannot execute arbitrary tools. Prepare a host card for the user's separate review and confirmation.", "error_type": "proposal_only", "tool": name})
     return None

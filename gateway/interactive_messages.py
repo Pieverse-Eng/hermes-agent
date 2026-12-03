@@ -75,13 +75,10 @@ class InteractionContext(BaseModel):
     workflow_skills: list[str] = Field(default_factory=list, max_length=3)
     workflow_resources: list[WorkflowResource] = Field(default_factory=list, max_length=8)
     tool_disclosure: Optional[Literal['full', 'compact']] = None
-    execution_policy: Optional[Literal["proposal_only", "pawpilot"]] = None
-    personal_tools: Optional[Literal["pip_v1"]] = None
+    execution_policy: Optional[Literal["proposal_only", "pawpilot", "instance_tools"]] = None
 
     @model_validator(mode="after")
     def bounded_host_data(self):
-        if self.personal_tools is not None and self.version != 2:
-            raise ValueError("Personal PIP tools require version 2")
         if self.version != 2 and (self.workflow_resources or self.tool_disclosure is not None):
             raise ValueError('Workflow references and compact disclosure require version 2')
         if len({(r.name, r.file_path) for r in self.workflow_resources}) != len(self.workflow_resources):
@@ -89,9 +86,9 @@ class InteractionContext(BaseModel):
         if self.workflow_skills and (self.version != 2 or len(set(self.workflow_skills)) != len(self.workflow_skills)
                                      or any(not 1 <= len(name) <= 128 for name in self.workflow_skills)):
             raise ValueError('Workflow skills require a bounded unique version-2 list')
-        if self.version == 1 and (self.mode is None or self.account_id is None or self.execution_policy == "pawpilot"):
+        if self.version == 1 and (self.mode is None or self.account_id is None or self.execution_policy not in (None, "proposal_only")):
             raise ValueError("Legacy interaction requires its original account scope")
-        if self.version == 2 and (self.execution_policy != "pawpilot" or self.mode is not None or self.account_id is not None or self.market_key is not None):
+        if self.version == 2 and (self.execution_policy not in ("pawpilot", "instance_tools") or self.mode is not None or self.account_id is not None or self.market_key is not None):
             raise ValueError("Version 2 separates page context from execution policy")
         if self.host_tools or self.serial_host_tools:
             if (self.version != 2 and not is_proposal_context(self.model_dump())) or len(set(self.host_tools)) != len(self.host_tools):
@@ -107,22 +104,17 @@ class InteractionContext(BaseModel):
         return self
 
 
-PIP_SESSION_PREFIX = "agent-chat-pip-v1-"
-
-
-def validate_pip_binding(context, session_id, session_key):
-    personal = (context or {}).get("personal_tools") == "pip_v1"
-    reserved = any(isinstance(key, str) and key.startswith(PIP_SESSION_PREFIX)
-                   for key in (session_id, session_key))
-    if not personal and not reserved:
-        return False
-    if not (personal and isinstance(session_id, str) and session_id.startswith(PIP_SESSION_PREFIX)
-            and (session_key is None or session_key == session_id)):
-        raise ValueError("PIP personal tools require a matching native PIP session")
-    suffix = session_id[len(PIP_SESSION_PREFIX):]
-    if str(UUID(suffix)) != suffix:
-        raise ValueError("Invalid native PIP session id")
-    return True
+def validate_instance_tool_binding(body: dict, session_key: Optional[str], run_key: str) -> None:
+    """Owner extensions belong to one ordinary native conversation and one Platform Run."""
+    session_id = body.get("session_id")
+    if not isinstance(session_id, str) or session_id != session_key or not session_id.startswith("agent-chat-"):
+        raise ValueError("A matching Agent Chat session key is required")
+    suffix = session_id.removeprefix("agent-chat-")
+    if str(UUID(suffix)) != suffix or not run_key or body["interaction_context"].get("context_id") != run_key:
+        raise ValueError("Invalid owner session or run key")
+    other_continuation = ("conversation_history", "previous_response_id", "hosted_room_dispatch", "_room_execution_policy")
+    if not isinstance(body.get("input"), str) or any(field in body for field in other_continuation):
+        raise ValueError("An owner Run must continue its native session")
 
 
 def is_proposal_context(context: Optional[dict]) -> bool:
@@ -143,13 +135,9 @@ def current_message_scope(deliver: Callable, context: Optional[dict] = None, *, 
     context_token = _context.set(deepcopy(context))
     try:
         from tools.execution_scope import host_tool_scope
-        manifest = context or {}
-        pip_personal = manifest.get("personal_tools") == "pip_v1"
-        host_names = manifest.get("host_tools", ())
-        with host_tool_scope(host_names if manifest.get("version") == 2 else (),
-                             compact=manifest.get("tool_disclosure") == "compact"), proposal_only_scope(
-                is_proposal_context(context), pip_personal=pip_personal,
-                host_tools=host_names, available_tools=available_tools):
+        with host_tool_scope((context or {}).get("host_tools", ()) if (context or {}).get("version") == 2 else (), compact=(context or {}).get('tool_disclosure') == 'compact'), proposal_only_scope(is_proposal_context(context),
+                                 host_tools=(context or {}).get("host_tools", ()),
+                                 available_tools=available_tools):
             yield
     finally:
         _context.reset(context_token)

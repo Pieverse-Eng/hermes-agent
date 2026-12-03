@@ -220,7 +220,10 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
 
     pinned_defs = [d for d in map(_pinned_def, pinned) if d]
     carried = {_def_name(d) for d in pinned_defs if _def_name(d) not in fresh and _def_name(d) in registered_names}
-    carried &= _config_permitted_names(agent) if carried else set()
+    if carried:
+        carried &= _config_permitted_names(agent)
+        # A previous Run's host manifest cannot supply a proxy absent from this Run.
+        carried.difference_update(registry.get_tool_names_for_toolset("api_host_tools"))
     merged = [d for d in pinned_defs if _def_name(d) in fresh or _def_name(d) in carried]
     pinned_names = {_def_name(d) for d in merged}
     merged.extend(t for t in fresh_defs if _def_name(t) not in pinned_names)
