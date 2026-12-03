@@ -469,7 +469,9 @@ def execution_scope_error(name: str):
                            "error_type": "public_room_only", "tool": name})
     from tools import pip_personal as pip
     allowed = _policy.get()
-    if pip.active.get() and (name not in allowed or not pip.permits_name(name, bound_host_tools())):
+    if pip.active.get():
+        if pip.permits_call(name, allowed, bound_host_tools()):
+            return None
         return json.dumps({"error": "This operation is outside the personal PIP tool permissions.",
                            "error_type": "pip_personal_scope", "tool": name})
     if allowed is not None and name not in allowed:

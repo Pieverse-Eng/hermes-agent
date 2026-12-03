@@ -3362,9 +3362,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         from hermes_cli.plugins import get_plugin_manager
         host_tool_names = self._available_host_tools()
         plugin_capabilities = get_plugin_manager().api_capabilities(set(host_tool_names))
-        pip_ready, pip_search_ready = (self._pip_personal_capabilities()
-                                      if plugin_capabilities.get("pawpilot_v3", {}).get("ready") is True
-                                      else (False, False))
+        pip_ready, pip_search_ready = self._pip_personal_capabilities(request, plugin_capabilities)
 
         from gateway.public_room import ROOM_MEMORY_FEATURE, ROOM_RESEARCH_FEATURE, room_capability
         return web.json_response({
@@ -3389,7 +3387,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "host_tools_v1": True,
                 "pawpilot_runtime_v2": True,
                 "pip_personal_v1": pip_ready,
-                "pip_personal_tenant_tools_v1": False,
+                "pip_personal_tenant_tools_v1": pip_ready,
                 "pip_web_search_v1": pip_search_ready,
                 "squad_room_isolation": (room_capability() if self._public_room_config_supported() else None),
                 # A later policy never changes the declaration above: deployed
@@ -5334,8 +5332,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # Plugins register into the active profile's overlay, not the global table.
         return registry.get_tool_names_for_toolset("api_host_tools")
 
-    def _pip_personal_capabilities(self):
-        if not self._expected_api_key():
+    def _supports_pip_tenant_tools(self, request):
+        # The ordinary gateway has no independent tenant tool execution domain.
+        return False
+
+    def _pip_personal_capabilities(self, request, plugin_capabilities=None):
+        if not self._expected_api_key() or not self._supports_pip_tenant_tools(request):
+            return False, False
+        if plugin_capabilities is None:
+            from hermes_cli.plugins import get_plugin_manager
+            plugin_capabilities = get_plugin_manager().api_capabilities(set(self._available_host_tools()))
+        if plugin_capabilities.get("pawpilot_v3", {}).get("ready") is not True:
             return False, False
         from gateway.run import _load_gateway_config
         from hermes_cli.tools_config import _get_platform_tools

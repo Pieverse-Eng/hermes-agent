@@ -853,7 +853,9 @@ class ToolRegistry:
         pip_scope = proposal_available_tools() if pip.active.get() else None
         for name in sorted(tool_names):
             entry = entries_by_name.get(name)
-            if not entry or (pip_scope is not None and name not in pip_scope):
+            if not entry:
+                continue
+            if pip_scope is not None and (name not in pip_scope or not pip.permits_entry(name, entry.toolset, bound_host_tools())):
                 continue
             # Room research tools and the room memory tool have no schema outside
             # a room that admits them, whichever toolsets the owner enabled.
@@ -911,9 +913,15 @@ class ToolRegistry:
         blocked = execution_scope_error(name)
         if blocked:
             return blocked
+        from tools import pip_personal
         entry = self.get_entry(name, scope=scope)
         if not entry:
             return tool_error(f"Unknown tool: {name}")
+        if pip_personal.active.get():
+            from tools.execution_scope import bound_host_tools
+            if ((scope is not None and scope != self.current_scope_key())
+                    or not pip_personal.permits_entry(name, entry.toolset, bound_host_tools())):
+                return tool_error("Tool unavailable for this tenant Run.", error_type="pip_personal_scope")
         if entry.toolset == "api_host_tools":
             # Proxy schemas are plugin-owned; execution belongs exclusively to
             # the authenticated current Run, never to a native fallback handler.

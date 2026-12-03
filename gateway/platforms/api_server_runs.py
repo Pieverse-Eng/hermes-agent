@@ -793,7 +793,7 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     except ValueError:
         return _json_error(_openai_error, "Invalid PIP session binding", code="invalid_interaction_context", status=400)
     if pip_personal:
-        if (not self._pip_personal_capabilities()[0] or body.get("hosted_room_dispatch") is not None
+        if (not self._pip_personal_capabilities(request)[0] or body.get("hosted_room_dispatch") is not None
                 or body.get("previous_response_id") is not None):
             return _json_error(_openai_error, "Personal PIP tools unavailable for this Run",
                                code="pip_personal_unavailable", status=400)
