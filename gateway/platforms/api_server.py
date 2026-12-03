@@ -884,7 +884,9 @@ if AIOHTTP_AVAILABLE:
             cl = request.headers.get("Content-Length")
             if cl is not None:
                 try:
-                    if int(cl) > MAX_REQUEST_BYTES:
+                    from gateway.owner_chat_attachments import FILE_LIMIT
+                    upload = request.method == "POST" and re.fullmatch(r"/api/sessions/agent-chat-[0-9a-f-]{36}/attachments", request.path)
+                    if int(cl) > (FILE_LIMIT if upload else MAX_REQUEST_BYTES):
                         return _error_response("Request body too large.", 413, code="body_too_large")
                 except ValueError:
                     return _error_response("Invalid Content-Length header.", 400, code="invalid_content_length")
@@ -1641,7 +1643,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     def _http_route_table(self) -> List[tuple]:
         """(method, path, handler) rows registered by ``connect()`` (a method so multiplex tests
         can assert the /p/<profile>/ mirrors without a listener)."""
+        from gateway.platforms.api_server_owner_chat import handle as owner_chat_handle
+        from functools import partial
+        owner_chat_endpoint = partial(owner_chat_handle, self)
         routes: List[tuple] = [
+            ("POST", "/api/sessions/{session_id}/attachments", owner_chat_endpoint),
+            ("GET", "/api/sessions/{session_id}/attachments/{attachment_id}", owner_chat_endpoint),
+            ("HEAD", "/api/sessions/{session_id}/attachments/{attachment_id}", owner_chat_endpoint),
+            ("PUT", "/api/sessions/{session_id}/messages/{message_id}/reaction", owner_chat_endpoint),
             ("GET", "/health", self._handle_health),
             ("GET", "/health/detailed", self._handle_health_detailed),
             ("GET", "/v1/health", self._handle_health),
@@ -3350,6 +3359,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         from hermes_cli.plugins import get_plugin_manager
         from gateway.run import _load_gateway_config
         from gateway.platforms.api_server_search import api_server_search_ready
+        from gateway.owner_chat import owner_chat_available
         from hermes_cli.tools_config import _get_platform_tools
         from agent.skill_utils import parse_config_string_list
 
@@ -3380,6 +3390,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "paper_proposal_only": True,
                 "live_proposal_only": True,
                 "host_tools_v1": True,
+                **dict.fromkeys(("owner_chat_binding_v1", "owner_chat_attachments_v1", "owner_chat_reactions_v1"),
+                                bool(self._expected_api_key()) and owner_chat_available()),
                 "instance_tool_extensions_v1": bool(self._expected_api_key()),
                 "web_search_v1": api_server_search_ready(enabled, disabled),
                 "pawpilot_runtime_v2": True,
@@ -3883,6 +3895,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "display_kind")
         payload = {key: message.get(key) for key in safe_keys if key in message}
         metadata = message.get("display_metadata")
+        if message.get("role") == "user" and isinstance(metadata, dict) and metadata.get("attachments"):
+            from gateway.owner_chat_attachments import public_attachments
+            payload["attachments"] = public_attachments(metadata["attachments"])
+        if isinstance(metadata, dict) and isinstance(metadata.get("reactions"), list):
+            from gateway.platforms.api_server_owner_chat import public_reactions
+            payload["reactions"] = public_reactions(metadata["reactions"])
         run = metadata.get("api_run") if isinstance(metadata, dict) else None
         if (message.get("role") == "user" and isinstance(run, dict)
                 and isinstance(run.get("id"), str) and re.fullmatch(r"run_[0-9a-f]{32}", run["id"])
@@ -5445,6 +5463,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 retryable=False)
             return False
         try:
+            from gateway.owner_chat_attachments import sweep_attachments
+            await asyncio.to_thread(sweep_attachments)
             mws = [mw for mw in (
                 self._make_profile_prefix_middleware(), cors_middleware, body_limit_middleware,
                 security_headers_middleware) if mw is not None]

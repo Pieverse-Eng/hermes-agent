@@ -29,7 +29,7 @@ class TurnFacadeMixin:
         turn_author: Optional[Dict[str, Any]] = None,
         relay_metadata: Optional[Dict[str, Any]] = None,
         reload_session_history: bool = False,
-        inference_only_user_prefix: Optional[str] = None,
+        inference_only_user_prefix: str | list[dict[str, Any]] | None = None,
     ) -> Dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``.
 

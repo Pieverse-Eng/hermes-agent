@@ -802,9 +802,18 @@ def _cleanup_invalid_pid_path(pid_path: Path, *, cleanup_stale: bool) -> None:
             path.unlink(missing_ok=True)
 
 
-def _try_acquire_file_lock(handle) -> bool:
+def _try_acquire_file_lock(handle, *, shared: bool = False) -> bool:
     try:
-        if _IS_WINDOWS:
+        if _IS_WINDOWS and shared:
+            # The CRT's LK_NBRLCK is exclusive too. LockFileEx supports multiple
+            # readers and conflicts with the writer's existing CRT byte-range lock.
+            import pywintypes
+            import win32con
+            import win32file
+            offset = pywintypes.OVERLAPPED()
+            offset.Offset = _WINDOWS_LOCK_OFFSET
+            win32file.LockFileEx(msvcrt.get_osfhandle(handle.fileno()), win32con.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, offset)
+        elif _IS_WINDOWS:
             handle.seek(0, os.SEEK_END)
             if handle.tell() == 0:
                 handle.write("\n")
@@ -812,7 +821,8 @@ def _try_acquire_file_lock(handle) -> bool:
             handle.seek(_WINDOWS_LOCK_OFFSET)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(handle.fileno(), mode | fcntl.LOCK_NB)
         return True
     except (BlockingIOError, OSError):
         return False
