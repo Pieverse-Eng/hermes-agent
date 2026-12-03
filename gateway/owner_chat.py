@@ -8,7 +8,7 @@ import re
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
 from uuid import UUID
@@ -26,6 +26,7 @@ class OwnerChatBinding:
     instance_id: str
     session_id: str
     run_key: str
+    user_text: str | None = field(default=None, repr=False, compare=False)
 
 
 _current: ContextVar[tuple[OwnerChatBinding, Event] | None] = ContextVar("hosted_owner_chat", default=None)

@@ -94,11 +94,14 @@ def _remove(root, db, item, rel):
         raise unavailable()
     lock = path.with_name(path.name + ".pin")
     if lock.exists():
-        with lock.open("r+b") as file:
+        with lock.open("r+") as file:
             if not _try_acquire_file_lock(file):
                 return
+            path.unlink(missing_ok=True)
+        # Admission takes this same index transaction before opening the lock.
         lock.unlink(missing_ok=True)
-    path.unlink(missing_ok=True)
+    else:
+        path.unlink(missing_ok=True)
     db.execute("DELETE FROM uploads WHERE id=?", (item,))
     for parent in [path.parent, path.parent.parent]:
         try:
@@ -222,7 +225,7 @@ async def receive_attachment(request, binding):
     digest = hashlib.sha256(head)
     try:
         partial.parent.mkdir(parents=True, exist_ok=True)
-        with partial.with_name(partial.name + ".pin").open("a+b") as pin:
+        with partial.with_name(partial.name + ".pin").open("a+") as pin:
             if not _try_acquire_file_lock(pin):
                 raise unavailable()
             with partial.open("xb") as file:
@@ -262,41 +265,36 @@ def _select(db, binding, ids):
     return result
 
 
-def stage_for_turn(binding, ids):
+def pin_attachments(pins: ExitStack, binding, ids):
+    """Check ownership, expiry and acquire shared pins in the same transaction as sweeping."""
     root = _root()
     if not (root / "index.db").is_file():
         raise unavailable()
     with _index(root) as db:
         attachments = _select(db, binding, ids)
-        if any(not a.path.is_file() or a.path.is_symlink() or not a.path.resolve().is_relative_to(root.resolve()) for a in attachments):
-            raise unavailable()
-        return attachments
-
-
-@contextmanager
-def turn_message(agent, text, attachments):
-    if not attachments:
-        yield text
-        return
-    from agent.image_routing import build_native_content_parts, decide_image_input_mode
-    from hermes_cli.config import load_config
-    with ExitStack() as stack:
-        for attachment in attachments:
+        for item in attachments:
+            path = item.path
+            if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()) or not path.is_file():
+                raise unavailable()
             try:
-                handle = stack.enter_context(attachment.path.with_name(attachment.path.name + ".pin").open("r+b"))
-                if not _try_acquire_file_lock(handle) or not attachment.path.is_file():
-                    raise unavailable()
+                handle = pins.enter_context(path.with_name(path.name + ".pin").open("r+"))
             except FileNotFoundError:
                 raise unavailable() from None
-        files = [a for a in attachments if a.kind == "file"]
-        images = [str(a.path) for a in attachments if a.kind == "image"]
-        prompt = "\n".join([text, *[f"Attached file {a.name!r}: {a.path}" for a in files]]).strip()
-        if images and getattr(agent, "api_mode", "") != "codex_app_server" and decide_image_input_mode(
-                getattr(agent, "provider", ""), getattr(agent, "model", ""), load_config(),
-                requested_provider=getattr(agent, "requested_provider", "")) == "native":
-            parts, skipped = build_native_content_parts(prompt, images)
-            if skipped:
+            if not _try_acquire_file_lock(handle, shared=True):
                 raise unavailable()
-            yield parts
-        else:
-            yield "\n".join([prompt, *[f"[Image attached at: {p}]" for p in images]]).strip()
+        return tuple(attachments)
+
+
+def inference_attachment_prefix(agent, attachments):
+    from agent.image_routing import build_native_content_parts, decide_image_input_mode
+    from hermes_cli.config import load_config
+
+    files = [f"Attached file {a.name!r}: {a.path}" for a in attachments if a.kind == "file"]
+    images = [str(a.path) for a in attachments if a.kind == "image"]
+    if images and agent.api_mode != "codex_app_server" and decide_image_input_mode(
+            agent.provider, agent.model, load_config(), requested_provider=getattr(agent, "requested_provider", "")) == "native":
+        parts, skipped = build_native_content_parts("\n".join(files) or "Attached images:", images)
+        if skipped:
+            raise unavailable()
+        return parts
+    return "\n".join([*files, *[f"[Image attached at: {path}]" for path in images]])

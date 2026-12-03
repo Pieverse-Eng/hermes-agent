@@ -13,7 +13,8 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -31,6 +32,31 @@ from agent.turn_author import parse_turn_author
 logger = logging.getLogger(__name__)
 
 _SKILL_TOOL_NAMES = frozenset({"skills_list", "skill_view", "skill_manage"})
+
+
+_request_only_input = ContextVar("request_only_user_input", default=False)
+
+
+@contextmanager
+def request_only_input_scope(enabled):
+    token = _request_only_input.set(enabled)
+    try:
+        yield
+    finally:
+        _request_only_input.reset(token)
+
+
+def has_request_only_input():
+    return _request_only_input.get()
+
+
+def with_inference_prefix(content, prefix):
+    if not prefix or not isinstance(content, str):
+        return content
+    if isinstance(prefix, str):
+        return f"{prefix}\n{content}"
+    from agent.conversation_loop import _clone_message_for_send
+    return [*_clone_message_for_send(prefix), {"type": "text", "text": content}]
 
 
 def _str_attr(agent: Any, name: str) -> str:
@@ -1238,7 +1264,7 @@ def _sanitize_model_for(agent: Any, moa_config: Any) -> Any:
 def build_api_messages(
     agent: Any, messages: List[Dict[str, Any]], *, current_turn_user_idx: Any,
     ext_prefetch_cache: Any, plugin_user_context: Any, moa_config: Any, active_system_prompt: Any,
-    inference_only_user_prefix: Optional[str] = None,
+    inference_only_user_prefix: str | list[dict[str, Any]] | None = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Build the wire copy of ``messages`` for one API call plus the effective system
     message. Returns ``(api_messages, effective_system)``.
@@ -1298,15 +1324,9 @@ def build_api_messages(
                 )
                 if _composed is not None:
                     api_msg["content"] = _composed
-            # Request-only text of this turn (the notes of a memory room).
-            # It goes on the API copy after the sidecar composition above,
-            # so the ``api_content`` stamp and the stored row never hold it.
-            if (
-                isinstance(inference_only_user_prefix, str)
-                and inference_only_user_prefix
-                and isinstance(api_msg.get("content"), str)
-            ):
-                api_msg["content"] = f"{inference_only_user_prefix}\n{api_msg['content']}"
+            # Add model-only input after sidecar composition, on the wire copy alone.
+            if inference_only_user_prefix:
+                api_msg["content"] = with_inference_prefix(api_msg.get("content"), inference_only_user_prefix)
         elif (
             isinstance(_api_content, str) and _api_content
             and msg.get("role") in ("user", "assistant")

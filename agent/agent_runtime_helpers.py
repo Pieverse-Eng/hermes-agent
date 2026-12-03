@@ -1412,10 +1412,10 @@ def dump_api_request_debug(
     agent, api_kwargs: Dict[str, Any], *, reason: str, error: Optional[Exception] = None
 ) -> Optional[Path]:
     """Dump the request body from api_kwargs (minus transport keys) for debugging provider 4xx failures."""
+    from agent.turn_context import has_request_only_input
     from tools.execution_scope import PUBLIC_ROOM_MEMORY_POLICY
-    if getattr(agent, "public_room_policy_id", None) == PUBLIC_ROOM_MEMORY_POLICY:
-        # The request of a memory room holds the notes of its squad. They stay
-        # in the room memory: no file gets a copy that a clear cannot remove.
+    if has_request_only_input() or getattr(agent, "public_room_policy_id", None) == PUBLIC_ROOM_MEMORY_POLICY:
+        # A dump would outlive the request-only input (e.g. an expiring upload or room note).
         return None
     try:
         body = {k: v for k, v in copy.deepcopy(api_kwargs).items() if v is not None and k != "timeout"}

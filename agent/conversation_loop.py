@@ -1530,7 +1530,7 @@ def _run_conversation_turn(
     persist_user_platform_id: Optional[str] = None,
     turn_author: Optional[Dict[str, Any]] = None,
     moa_config: Optional[dict[str, Any]] = None,
-    inference_only_user_prefix: Optional[str] = None,
+    inference_only_user_prefix: str | list[dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     """Run a complete conversation with tool calling until completion; returns the result dict.
 
@@ -1603,8 +1603,10 @@ def _run_conversation_turn(
     # Opt-in runtime: api_mode == codex_app_server hands the whole turn to the codex
     # app-server subprocess (see agent/transports/codex_app_server_session.py).
     if agent.api_mode == "codex_app_server":
+        from agent.turn_context import with_inference_prefix
         codex_result = agent._run_codex_app_server_turn(
-            user_message=s.user_message, original_user_message=s.original_user_message,
+            user_message=with_inference_prefix(s.user_message, inference_only_user_prefix),
+            original_user_message=s.original_user_message,
             messages=s.messages, effective_task_id=s.effective_task_id,
             should_review_memory=s._should_review_memory,
         )
@@ -1689,7 +1691,7 @@ def run_conversation(
     persist_user_platform_id: Optional[str] = None,
     moa_config: Optional[dict[str, Any]] = None,
     turn_author: Optional[Dict[str, Any]] = None,
-    inference_only_user_prefix: Optional[str] = None,
+    inference_only_user_prefix: str | list[dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     """Run one turn (see ``_run_conversation_turn``) and export the current-turn boundary.
 
@@ -1698,13 +1700,13 @@ def run_conversation(
     ``{turn_id, current_turn_user_idx}`` pair is stamped beside the exact ``messages`` it
     addresses, after every history rewrite including post-turn micro-compaction.
 
-    ``inference_only_user_prefix``: optional line that each model request of this turn sends
+    ``inference_only_user_prefix``: optional text or content parts that each model request of this turn sends
     before the current user message, and that nothing else gets. It is never part of
     ``messages``: it is not stored (neither as content nor as an ``api_content`` sidecar), not
     returned in the transcript and not summarized. A memory room sends the notes of its squad
     this way, so a clear of those notes leaves no copy in the session history.
     """
-    from agent.turn_context import export_current_turn_boundary
+    from agent.turn_context import export_current_turn_boundary, request_only_input_scope
     from tools.execution_scope import PublicRoomBudget, is_public_room_scope
     from tools.vision_tools_history_budget import native_turn_images
 
@@ -1721,7 +1723,8 @@ def run_conversation(
 
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
-    with native_turn_images(user_message):
+    native_input = inference_only_user_prefix if isinstance(inference_only_user_prefix, list) else user_message
+    with native_turn_images(native_input), request_only_input_scope(bool(inference_only_user_prefix)):
         result = _run_conversation_turn(
             agent,
             user_message,

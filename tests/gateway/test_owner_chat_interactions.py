@@ -1,10 +1,14 @@
 """Hosted PIP uploads, durable feedback, and exact per-operation owner authority."""
+import asyncio
 import base64
 import hashlib
 import io
 import json
+import sqlite3
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -54,7 +58,8 @@ def owner_gateway(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_attachments_reach_signed_turn_and_retry_only_replays(owner_gateway, monkeypatch):
+@pytest.mark.parametrize("mode", ["native", "text"])
+async def test_attachments_reach_signed_turn_and_retry_only_replays(owner_gateway, monkeypatch, mode):
     adapter, db, app, session, headers = owner_gateway
     upload = f"/api/sessions/{session}/attachments"
     caption = "Read these files"
@@ -62,23 +67,32 @@ async def test_attachments_reach_signed_turn_and_retry_only_replays(owner_gatewa
     encoded = io.BytesIO()
     Image.new("RGB", (2, 2)).save(encoded, format="PNG")
     png = encoded.getvalue()
-    from agent import image_routing
-    monkeypatch.setattr(image_routing, "decide_image_input_mode", lambda *args, **kwargs: "native")
+    (db.db_path.parent / "config.yaml").write_text(f"model:\n  supports_vision: {str(mode == 'native').lower()}\n")
 
-    seen = []
-    copies = []
-    class Agent(RecordingAgent):
-        def run_conversation(self, *, user_message, persist_user_message, persist_user_display_metadata, **kwargs):
-            from contextvars import copy_context
-            copies.append(copy_context())
-            seen.append(owner_chat.current_owner_chat().session_id)
-            with delegated_child_context("child"):
-                assert owner_chat.current_owner_chat() is None
-            assert user_message[1]["image_url"]["url"].endswith(base64.b64encode(png).decode())
-            assert Path(user_message[0]["text"].split("Attached file 'note.txt': ")[1].split("\n")[0]).read_bytes() == b"owner document"
-            db.append_message(session, "user", persist_user_message, display_metadata=persist_user_display_metadata)
-            return {"final_response": "Read both."}
-    monkeypatch.setattr(adapter, "_create_agent", lambda **kw: Agent())
+    from contextvars import copy_context
+    from run_agent import AIAgent
+
+    provider_rows, user_texts, copies = [], [], []
+    def complete(**kwargs):
+        copies.append(copy_context())
+        binding = owner_chat.current_owner_chat()
+        assert binding.session_id == session and binding.user_text not in repr(binding)
+        user_texts.append(binding.user_text)
+        with delegated_child_context("child"):
+            assert owner_chat.current_owner_chat() is None
+        provider_rows.append([m["content"] for m in kwargs["messages"] if m["role"] == "user"])
+        reply = SimpleNamespace(content="Read both.", reasoning=None, tool_calls=[])
+        return SimpleNamespace(model="test/model", choices=[SimpleNamespace(message=reply, finish_reason="stop")], usage=None)
+
+    client_stub = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
+    monkeypatch.setattr("agent.process_bootstrap.OpenAI", lambda **kwargs: client_stub)
+    monkeypatch.setattr("agent.title_generator.call_llm", lambda **kwargs: None)
+    agent = AIAgent(model="test/model", api_key="test-key", base_url="http://localhost:8080/v1",
+                    session_db=db, session_id=session, enabled_toolsets=[], platform="api_server",
+                    quiet_mode=True, skip_context_files=True, skip_memory=True, max_iterations=1)
+    agent._disable_streaming = True
+    monkeypatch.setenv("HERMES_DUMP_REQUESTS", "1")
+    monkeypatch.setattr(adapter, "_create_agent", lambda **kw: agent)
     async with TestClient(TestServer(app)) as client:
         ids = []
         for name, data, kind in [("note.txt", b"owner document", "file"), ("pixel.jpg", png, "image")]:
@@ -102,11 +116,33 @@ async def test_attachments_reach_signed_turn_and_retry_only_replays(owner_gatewa
         await settle(adapter, run_id)
         response = await client.post("/v1/runs", data=body, headers=signed)
         assert (await response.json())["run_id"] == run_id
-        assert seen == [session] and copies[0].run(owner_chat.current_owner_chat) is None
+        assert len(provider_rows) == 1 and copies[0].run(owner_chat.current_owner_chat) is None
+        [wire] = provider_rows[0]
+        if mode == "native":
+            assert next(p["image_url"]["url"] for p in wire if p["type"] == "image_url").endswith(
+                base64.b64encode(png).decode())
+            wire = "\n".join(p["text"] for p in wire if p["type"] == "text")
+        assert not list(agent.logs_dir.glob("request_dump_*.json"))
+        assert caption in wire
+        docpath = wire.split("Attached file 'note.txt': ")[1].splitlines()[0]
+        assert Path(docpath).read_bytes() == b"owner document"
+        # A fresh model call reads the canonical persisted row from this same native session.
+        followup = json.dumps({"session_id": session, "input": "Continue"}).encode()
+        signed = headers("POST", "/v1/runs", followup, key=str(uuid4()))
+        response = await client.post("/v1/runs", data=followup, headers=signed)
+        await settle(adapter, (await response.json())["run_id"])
+        assert provider_rows[1] == [caption, "Continue"]
+        assert user_texts == [caption, "Continue"]
+        assert list(agent.logs_dir.glob("request_dump_*.json"))
         row = next(m for m in db.get_messages(session) if m["role"] == "user")
         assert row["content"] == caption
         assert [r["attachmentId"] for r in row["display_metadata"]["attachments"]] == ids
-        assert "data:image" not in json.dumps(row) and str(scratch._root()) not in json.dumps(row)
+        with sqlite3.connect(db.db_path) as connection:
+            stored = connection.execute("SELECT content,api_content,display_metadata FROM messages WHERE session_id=?",
+                                        (session,)).fetchall()
+        durable = json.dumps(stored)
+        assert str(scratch._root()) not in durable and base64.b64encode(png).decode() not in durable
+        assert "owner document" not in durable and "data:image" not in durable
 
 
 @pytest.mark.asyncio
@@ -176,9 +212,8 @@ async def test_reaction_put_is_idempotent_and_survives_history_without_a_run(own
 
 
 @pytest.mark.asyncio
-async def test_concurrent_uploads_share_capacity_and_live_turn_retains_expired_file(owner_gateway, monkeypatch):
-    import asyncio
-
+@pytest.mark.parametrize("cancel_queued", [False, True])
+async def test_concurrent_uploads_share_capacity_and_live_turn_retains_expired_file(owner_gateway, monkeypatch, cancel_queued):
     adapter, db, app, session, headers = owner_gateway
     data = b"only one fits"
     monkeypatch.setattr(scratch, "PROFILE_LIMIT", len(data))
@@ -189,21 +224,64 @@ async def test_concurrent_uploads_share_capacity_and_live_turn_retains_expired_f
         responses = await asyncio.gather(*(client.post(path, data=data, headers=signed) for _ in range(2)))
         assert sorted(r.status for r in responses) == [201, 507]
         item = await next(r for r in responses if r.status == 201).json()
-        binding = owner_chat.verify_owner_request(signed, "POST", path, session, run_key="one.txt",
-                                                  body_sha256=hashlib.sha256(data).hexdigest())
-        files = scratch.stage_for_turn(binding, [item["attachmentId"]])
-        with scratch.turn_message(None, "Read", files):
+        body = json.dumps({"session_id": session, "input": "Read", "attachment_ids": [item["attachmentId"]]}).encode()
+        signed_run = headers("POST", "/v1/runs", body, key=str(uuid4()))
+        # Hold the real run between HTTP acceptance and worker construction; then cancel
+        # while the executor is still reading. Both phases own the same pin.
+        from gateway import platform_activity
+        admitted, create_worker = asyncio.Event(), asyncio.Event()
+        real_begin = platform_activity.begin_platform_activity
+        async def delayed_begin():
+            admitted.set()
+            await create_worker.wait()
+            return await real_begin()
+        monkeypatch.setattr(platform_activity, "begin_platform_activity", delayed_begin)
+        reading, finish, stopped = threading.Event(), threading.Event(), asyncio.Event()
+        loop = asyncio.get_running_loop()
+        held_path = next(scratch._root().glob("*/files/*.txt"))
+        class Reader(RecordingAgent):
+            def run_conversation(self, **kwargs):
+                reading.set()
+                assert finish.wait(10)
+                assert held_path.read_bytes() == data
+                return {"final_response": "read"}
+            def interrupt(self, *args, **kwargs):
+                loop.call_soon_threadsafe(stopped.set)
+        monkeypatch.setattr(adapter, "_create_agent", lambda **kw: Reader())
+        reply = await client.post("/v1/runs", data=body, headers=signed_run)
+        assert reply.status == 202
+        run_id = (await reply.json())["run_id"]
+        await asyncio.wait_for(admitted.wait(), 5)
+        task = adapter._active_run_tasks[run_id]
+        try:
+            download = f"{path}/{item['attachmentId']}"
+            assert (await client.head(download, headers=headers("HEAD", download, b""))).status == 200
             with scratch._index(scratch._root()) as index:
                 index.execute("UPDATE uploads SET expires=0")
             scratch.sweep_attachments()
-            assert files[0].path.read_bytes() == data
+            assert held_path.read_bytes() == data
             assert (await client.post(path, data=data, headers=signed)).status == 507
+            if cancel_queued:
+                task.cancel()
+            else:
+                create_worker.set()
+                assert await asyncio.to_thread(reading.wait, 5)
+                task.cancel()
+                await asyncio.wait_for(stopped.wait(), 5)
+                task.cancel()
+                await asyncio.sleep(0)
+                scratch.sweep_attachments()
+                assert held_path.read_bytes() == data and not task.done()
+        finally:
+            create_worker.set()
+            finish.set()
+            await asyncio.gather(task, return_exceptions=True)
         # A fresh API-only gateway prunes stale bytes on startup before accepting uploads.
         restarted = _make_adapter("pip-owner-integration-" + uuid4().hex)
         restarted._host, restarted._port = "127.0.0.1", 0
         try:
             assert await restarted.connect()
-            assert not files[0].path.exists()
+            assert not held_path.exists()
         finally:
             await restarted.disconnect()
         assert (await client.post(path, data=data, headers=signed)).status == 201

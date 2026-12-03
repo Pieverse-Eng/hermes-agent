@@ -5,13 +5,14 @@ import asyncio
 import hashlib
 import json
 import re
+from contextlib import ExitStack
 
 from urllib.parse import quote
 
 from aiohttp import web
 
 from gateway.owner_chat import verify_owner_request
-from gateway.owner_chat_attachments import AttachmentError, receive_attachment, stage_for_turn
+from gateway.owner_chat_attachments import AttachmentError, receive_attachment
 
 
 def public_reactions(reactions):
@@ -44,12 +45,13 @@ async def handle(self, request):
     if room is not None:
         return room
     if request.method in {"GET", "HEAD"}:
-        try:
-            [item] = await asyncio.to_thread(stage_for_turn, binding, [request.match_info["attachment_id"]])
-            handle = item.path.open("rb")
-        except (AttachmentError, FileNotFoundError):
-            return _error_response("Attachment expired or unavailable.", 410, code="attachment_unavailable")
-        with handle:
+        from gateway.platforms.api_server_runs import _pin_request_attachments
+        with ExitStack() as pins:
+            try:
+                [item] = await _pin_request_attachments(pins, binding, [request.match_info["attachment_id"]])
+                handle = pins.enter_context(item.path.open("rb"))
+            except (AttachmentError, FileNotFoundError):
+                return _error_response("Attachment expired or unavailable.", 410, code="attachment_unavailable")
             response = web.StreamResponse(headers={
                 "Content-Type": "application/octet-stream", "Content-Length": str(item.size),
                 "Content-Disposition": "attachment; filename*=UTF-8''" + quote(item.name, safe=""),
