@@ -847,11 +847,13 @@ class ToolRegistry:
             PUBLIC_ROOM_ONLY_TOOLSETS, bound_host_tools, proposal_available_tools,
             public_room_tool_names,
         )
+        from tools import pip_personal as pip
         host_scope = (proposal_available_tools() or frozenset()) | bound_host_tools()
         room_tools = public_room_tool_names() or frozenset()
+        pip_scope = proposal_available_tools() if pip.active.get() else None
         for name in sorted(tool_names):
             entry = entries_by_name.get(name)
-            if not entry:
+            if not entry or (pip_scope is not None and name not in pip_scope):
                 continue
             # Room research tools and the room memory tool have no schema outside
             # a room that admits them, whichever toolsets the owner enabled.

@@ -710,6 +710,8 @@ async def run_internal_session_turn(self, *, session_id: str, text: str, profile
             if err is not None or not session:
                 raise RuntimeError(
                     f"internal wake target session {resolved!r} is not in the active profile store")
+            if await self._private_session_refusal(resolved) is not None:
+                raise RuntimeError("Restricted session requires its authenticated run policy")
             history = await self._conversation_history_for_session(resolved)
             # Same route resolution as the HTTP self-post (/v1/chat/completions): a model_routes
             # alias for the virtual model applies to the wake turn too.
@@ -736,7 +738,7 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     """POST /v1/runs — start an agent run, return run_id immediately."""
     _openai_error = _api_server._openai_error
     # Long-term memory scope header (see chat_completions for details).
-    gateway_session_key, key_err = self._parse_session_key_header(request)
+    gateway_session_key, key_err = self._parse_session_key_header(request, allow_pip=True)
     if key_err is not None:
         return key_err
     try:
@@ -776,7 +778,7 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     # The history grant of this Run, `(grant, path)`, or None: also from the
     # body only. The fingerprint holds it as a hash; nothing logs it.
     room_history = room_history_binding(body) if public_room else None
-    from gateway.interactive_messages import InteractionContext, is_proposal_context
+    from gateway.interactive_messages import InteractionContext, is_proposal_context, validate_pip_binding
     interaction_context = None
     if body.get("interaction_context") is not None:
         try:
@@ -786,6 +788,18 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
         except (ValueError, TypeError):
             return _json_error(
                 _openai_error, "Invalid interaction_context", code="invalid_interaction_context", status=400)
+    try:
+        pip_personal = validate_pip_binding(interaction_context, body.get("session_id"), gateway_session_key)
+    except ValueError:
+        return _json_error(_openai_error, "Invalid PIP session binding", code="invalid_interaction_context", status=400)
+    if pip_personal:
+        if (not self._pip_personal_capabilities()[0] or body.get("hosted_room_dispatch") is not None
+                or body.get("previous_response_id") is not None):
+            return _json_error(_openai_error, "Personal PIP tools unavailable for this Run",
+                               code="pip_personal_unavailable", status=400)
+        auth_error = self._check_auth(request)
+        if auth_error is not None:
+            return auth_error
     publication_ack = body.get("publication_ack", False)
     if not isinstance(publication_ack, bool) or (publication_ack and not self._expected_api_key()):
         return _json_error(_openai_error, "Publication acknowledgements require an authenticated Run",
@@ -856,10 +870,11 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     # id whatever the source of its history, also when the request brings its own history: a
     # session that continues a room session (a fork, a compression child) is refused here, before
     # any history or Agent. A Run without a room policy never writes into a room session.
+    pip_session_id = body.get("session_id") if pip_personal else None
     if not public_room and session_id:
-        room_refusal = await self._room_session_refusal(session_id)
-        if room_refusal is not None:
-            return room_refusal
+        session_refusal = await self._private_session_refusal(session_id, pip_session_id=pip_session_id)
+        if session_refusal is not None:
+            return session_refusal
     run_id = f"run_{uuid.uuid4().hex}"
     self._run_owners[run_id] = self._run_idempotency_scope(request)
     # Same precedence as /v1/responses: body session_id > response chain > X-Hermes-Session-Key
@@ -909,18 +924,19 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
         try:
             # The named session was checked above. The session that this Run resumes is the tip
             # of its compression chain: check it too.
-            from gateway.public_room import is_room_session
-            continues_room = await asyncio.to_thread(is_room_session, session_id, db)
-            if not continues_room:
+            from gateway.public_room import private_session_error
+            policy_error = await asyncio.to_thread(private_session_error, session_id, db, pip_session_id=pip_session_id)
+            if policy_error is None:
                 conversation_history = await asyncio.to_thread(db.get_messages_as_conversation, session_id)
         except Exception:
             logger.exception("Native run history could not be loaded")
             self._run_owners.pop(run_id, None)
             return _json_error(
                 _openai_error, "Session history unavailable", code="session_db_unavailable", status=503)
-        if continues_room:
+        if policy_error is not None:
             self._run_owners.pop(run_id, None)
-            return _json_error(_openai_error, "Invalid isolated room request", code="invalid_room_policy", status=400)
+            message, code = policy_error
+            return _json_error(_openai_error, message, code=code, status=400)
     q = self._run_streams[run_id] = _RunStream()
     created_at = self._run_streams_created[run_id] = time.time()
     self._run_approval_sessions[run_id] = run_id  # approval session key (see _RunLaunch)
@@ -953,7 +969,8 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
             **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")},
             interactive_messages=True, public_room=public_room, room_policy=room_policy,
             room_history=room_history, host_tool_names=host_tool_names,
-            proposal_only=is_proposal_context(interaction_context),
+            proposal_only=is_proposal_context(interaction_context) or pip_personal,
+            pip_personal=pip_personal,
             bound_business_tools=(interaction_context or {}).get("version") == 2,
             tool_disclosure=(interaction_context or {}).get("tool_disclosure") or "full"),
         request_profile=_api_server._api_request_profile.get(),
@@ -1031,7 +1048,8 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
     agent_kwargs = run.agent_kwargs
     with self._profile_scope(run.request_profile), current_message_scope(
         deliver_current, run.interaction_context,
-        available_tools=getattr(agent, "valid_tool_names", None),
+        available_tools=getattr(agent, "_pip_tool_grant", None) if run.agent_kwargs.get("pip_personal")
+        else getattr(agent, "valid_tool_names", None),
     ), host_tool_scope(host_broker), public_room_scope(
         bool(agent_kwargs.get("public_room")), policy=agent_kwargs.get("room_policy"),
         memory=room_memory, history=agent_kwargs.get("room_history"),

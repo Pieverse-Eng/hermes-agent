@@ -269,6 +269,28 @@ def _finish_debug(call_name: str, debug_call_data: dict, error_msg: Optional[str
     return None if error_msg is None else tool_error(error_msg)
 
 
+def _resolve_search_provider():
+    _ensure_web_plugins_loaded()
+    from agent.web_search_registry import get_active_search_provider, get_provider
+    backend = _get_search_backend()
+    provider = get_provider(backend) if backend else None
+    if provider is None and backend and selection_exists("web"):
+        return None, _strict_selection_error("search", backend)
+    if provider is None or not provider.supports_search():
+        provider = get_active_search_provider()
+    return provider, None
+
+
+def search_provider_is_ready() -> bool:
+    """Check the provider this search would use, without sending a query."""
+    try:
+        provider, _error = _resolve_search_provider()
+        return _provider_is_ready(provider)
+    except Exception as exc:
+        logger.debug("Web search readiness unavailable: %s", exc)
+        return False
+
+
 def web_search_tool(query: str, limit: int = 5) -> str:
     """Search the web via the configured backend.
 
@@ -289,17 +311,11 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         if is_interrupted():
             return tool_error("Interrupted", success=False)
         # Sync only — every provider's search() is sync.
-        _ensure_web_plugins_loaded()
-        from agent.web_search_registry import get_active_search_provider, get_provider as _wsp_get_provider
-        backend = _get_search_backend()
-        provider = _wsp_get_provider(backend) if backend else None
-        if provider is None or not provider.supports_search():
-            if provider is None and backend and selection_exists("web"):
-                error_text = debug_call_data["error"] = _strict_selection_error("search", backend)
-                _finish_debug("web_search_tool", debug_call_data)
-                return json.dumps({"success": False, "error": error_text}, indent=2, ensure_ascii=False)
-            # Never-configured install: legacy availability-walked autodetect.
-            provider = get_active_search_provider()
+        provider, selection_error = _resolve_search_provider()
+        if selection_error:
+            debug_call_data["error"] = selection_error
+            _finish_debug("web_search_tool", debug_call_data)
+            return json.dumps({"success": False, "error": selection_error}, indent=2, ensure_ascii=False)
 
         if provider is None:
             fallback = "No web search provider configured. Run `hermes tools` to set one up."

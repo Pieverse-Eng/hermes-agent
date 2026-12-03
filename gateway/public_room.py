@@ -340,17 +340,30 @@ def is_room_session(session_id, db=None) -> bool:
     `db` is the session store. Without it the id alone decides. A store that
     cannot answer raises, and the caller refuses the request.
     """
-    seen: set[str] = set()
+    return any(key.startswith(ROOM_SESSION_FAMILY) for key in _session_ancestry(session_id, db))
+
+
+def _session_ancestry(session_id, db):
+    seen = set()
     current = session_id
     while isinstance(current, str) and current and current not in seen:
-        if current.startswith(ROOM_SESSION_FAMILY):
-            return True
+        yield current
         if db is None:
-            return False
+            return
         seen.add(current)
         session = db.get_session(current)
         current = session.get("parent_session_id") if session else None
-    return False
+
+
+def private_session_error(session_id, db=None, *, pip_session_id=None):
+    """A generic turn cannot inherit restricted history through a compression or fork id."""
+    from gateway.interactive_messages import PIP_SESSION_PREFIX
+    for key in _session_ancestry(session_id, db):
+        if key.startswith(ROOM_SESSION_FAMILY):
+            return ("Invalid isolated room request", "invalid_room_policy")
+        if key.startswith(PIP_SESSION_PREFIX) and key != pip_session_id:
+            return ("PIP sessions require their personal tool policy", "invalid_interaction_context")
+    return None
 
 
 def validate_room_request(body, *, authenticated):

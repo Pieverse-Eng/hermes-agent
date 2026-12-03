@@ -219,8 +219,8 @@ def get_tool_definitions(enabled_toolsets: Optional[List[str]] = None, disabled_
     skip_tool_search_assembly returns raw schemas for every enabled tool — only
     the tool_search bridge should use it (it reads the real, uncollapsed catalog).
     """
-    from tools.execution_scope import proposal_available_tools
-    if proposal_available_tools() is not None:
+    from tools.execution_scope import is_proposal_only_scope
+    if is_proposal_only_scope():
         skip_tool_search_assembly = True
 
     def compute():
@@ -274,13 +274,14 @@ def _tool_defs_cache_key(
         cfg_fp = file_signature(cfg_stat)
     except (FileNotFoundError, OSError, ImportError):
         cfg_fp = None
+    from tools import pip_personal
     from tools.execution_scope import proposal_available_tools, bound_host_tools, compact_tool_disclosure
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
         frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope,
-        proposal_available_tools(), bound_host_tools(), compact_tool_disclosure(),
+        proposal_available_tools(), bound_host_tools(), compact_tool_disclosure(), pip_personal.active.get(),
     )
 
 

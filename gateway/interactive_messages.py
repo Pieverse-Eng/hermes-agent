@@ -10,7 +10,7 @@ from copy import deepcopy
 from typing import Callable, Literal, Optional
 from urllib.parse import urlsplit
 from pathlib import PurePosixPath
-from uuid import uuid4
+from uuid import UUID, uuid4
 import json
 from tools.execution_scope import proposal_only_scope
 
@@ -76,9 +76,12 @@ class InteractionContext(BaseModel):
     workflow_resources: list[WorkflowResource] = Field(default_factory=list, max_length=8)
     tool_disclosure: Optional[Literal['full', 'compact']] = None
     execution_policy: Optional[Literal["proposal_only", "pawpilot"]] = None
+    personal_tools: Optional[Literal["pip_v1"]] = None
 
     @model_validator(mode="after")
     def bounded_host_data(self):
+        if self.personal_tools is not None and self.version != 2:
+            raise ValueError("Personal PIP tools require version 2")
         if self.version != 2 and (self.workflow_resources or self.tool_disclosure is not None):
             raise ValueError('Workflow references and compact disclosure require version 2')
         if len({(r.name, r.file_path) for r in self.workflow_resources}) != len(self.workflow_resources):
@@ -104,6 +107,24 @@ class InteractionContext(BaseModel):
         return self
 
 
+PIP_SESSION_PREFIX = "agent-chat-pip-v1-"
+
+
+def validate_pip_binding(context, session_id, session_key):
+    personal = (context or {}).get("personal_tools") == "pip_v1"
+    reserved = any(isinstance(key, str) and key.startswith(PIP_SESSION_PREFIX)
+                   for key in (session_id, session_key))
+    if not personal and not reserved:
+        return False
+    if not (personal and isinstance(session_id, str) and session_id.startswith(PIP_SESSION_PREFIX)
+            and (session_key is None or session_key == session_id)):
+        raise ValueError("PIP personal tools require a matching native PIP session")
+    suffix = session_id[len(PIP_SESSION_PREFIX):]
+    if str(UUID(suffix)) != suffix:
+        raise ValueError("Invalid native PIP session id")
+    return True
+
+
 def is_proposal_context(context: Optional[dict]) -> bool:
     """Paper's legacy policy and explicit Live policy share the same restrictions."""
     return bool(context and (context.get("mode") == "paper" or
@@ -122,9 +143,13 @@ def current_message_scope(deliver: Callable, context: Optional[dict] = None, *, 
     context_token = _context.set(deepcopy(context))
     try:
         from tools.execution_scope import host_tool_scope
-        with host_tool_scope((context or {}).get("host_tools", ()) if (context or {}).get("version") == 2 else (), compact=(context or {}).get('tool_disclosure') == 'compact'), proposal_only_scope(is_proposal_context(context),
-                                 host_tools=(context or {}).get("host_tools", ()),
-                                 available_tools=available_tools):
+        manifest = context or {}
+        pip_personal = manifest.get("personal_tools") == "pip_v1"
+        host_names = manifest.get("host_tools", ())
+        with host_tool_scope(host_names if manifest.get("version") == 2 else (),
+                             compact=manifest.get("tool_disclosure") == "compact"), proposal_only_scope(
+                is_proposal_context(context), pip_personal=pip_personal,
+                host_tools=host_names, available_tools=available_tools):
             yield
     finally:
         _context.reset(context_token)

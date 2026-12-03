@@ -1756,7 +1756,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "[%s] declared-conversation bind failed for %s", self.name, sid, exc_info=True)
 
     def _parse_session_key_header(
-        self, request: "web.Request") -> tuple[Optional[str], Optional["web.Response"]]:
+        self, request: "web.Request", *, allow_pip: bool = False) -> tuple[Optional[str], Optional["web.Response"]]:
         """Validate ``X-Hermes-Session-Key`` (per-channel memory scope) -> ``(key_or_None, None)``
         or ``(None, error)``. Requires API-key auth so a client can't guess another scope."""
         raw = request.headers.get("X-Hermes-Session-Key", "").strip()
@@ -1774,6 +1774,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return None, _invalid_request("Invalid session key")
         if len(raw) > self._MAX_SESSION_HEADER_LEN:
             return None, _invalid_request("Session key too long")
+        from gateway.interactive_messages import PIP_SESSION_PREFIX
+        if not allow_pip and raw.startswith(PIP_SESSION_PREFIX):
+            return None, _error_response("PIP sessions require their personal tool policy", 400,
+                                         code="invalid_interaction_context")
         return raw, None
 
     # -- Responses state ----------------------------------------------------------------
@@ -2271,7 +2275,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         room_dispatch: Optional[Dict[str, Any]] = None,
         room_execution_policy: Optional[Dict[str, Any]] = None,
         interactive_messages: bool = False, proposal_only: bool = False,
-        host_tool_names: tuple[str, ...] = (), bound_business_tools: bool = False,
+        host_tool_names: tuple[str, ...] = (), bound_business_tools: bool = False, pip_personal: bool = False,
         tool_disclosure: str = 'full', public_room: bool = False, room_policy: Optional[str] = None,
         room_memory: Any = None, room_history: Any = None) -> Any:
         """Create an AIAgent from the gateway runtime config + platform toolsets.
@@ -2323,6 +2327,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             require_room_runtime(runtime_kwargs.get("api_mode"),
                                  provider=runtime_kwargs.get("provider"),
                                  base_url=runtime_kwargs.get("base_url"))
+        if pip_personal and (not bound_business_tools or public_room or room_dispatch is not None):
+            raise ValueError("Personal PIP tools require a private bound Run")
         if public_room and (proposal_only or host_tool_names or bound_business_tools):
             raise ValueError("Public room policy cannot bind business tools")
         user_config = _load_gateway_config()
@@ -2336,7 +2342,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             enabled_toolsets = sorted(set(enabled_toolsets) | {"api_interactions"})
 
         owner_tool_names = None
-        if proposal_only:
+        if pip_personal:
+            from tools import pip_personal as pip
+            owner_tool_names = pip.native_names(enabled_toolsets, user_config)
+
+        elif proposal_only:
             from toolsets import resolve_toolset
             owner_tool_names = set().union(*(set(resolve_toolset(name)) for name in enabled_toolsets))
             enabled_toolsets = ["api_proposal_only"] + (["memory"] if "memory" in owner_tool_names else [])
@@ -2388,15 +2398,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "memory_manager": self._memory_sessions.checkout(session_id),
             **({"skip_memory": True, "skip_context_files": True, "load_soul_identity": False}
                if public_room else {})}
+        if pip_personal:
+            agent_kwargs["disabled_toolsets"] = pip.disabled_toolsets(user_config)
         if request_service_tier is not _REQUEST_OPTION_MISSING:
             agent_kwargs["service_tier"] = request_service_tier
         from tools.execution_scope import (
             PROPOSAL_ONLY_TOOL_NAMES, host_tool_scope, proposal_only_scope, public_room_scope)
-        allowed = ((PROPOSAL_ONLY_TOOL_NAMES & (owner_tool_names | {"send_message", "clarify"}))
-                   | set(host_tool_names)) if proposal_only else None
+        allowed = None
+        if pip_personal:
+            allowed = owner_tool_names | set(host_tool_names)
+        elif proposal_only:
+            allowed = (PROPOSAL_ONLY_TOOL_NAMES & (owner_tool_names | {"send_message", "clarify"})) | set(host_tool_names)
         with host_tool_scope(host_tool_names if bound_business_tools else (),
                              compact=bound_business_tools and tool_disclosure == 'compact'), \
-                proposal_only_scope(proposal_only, host_tools=host_tool_names, available_tools=allowed), \
+                proposal_only_scope(proposal_only, host_tools=host_tool_names, available_tools=allowed, pip_personal=pip_personal), \
                 public_room_scope(public_room, policy=room_policy, memory=room_memory, history=room_history):
             agent = AIAgent(**agent_kwargs)
         if public_room:
@@ -2415,12 +2430,18 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # Native assembly already keeps bound proxies/current delivery eager
             # and sanitized. Do not append a second unsanitized catalog here.
             agent._skip_mcp_refresh = True
-        if proposal_only:
+        if pip_personal:
+            # The native Agent also owns context-engine tools and the configured
+            # discovery bridges. Include them from its constructed catalogue.
+            agent.tools = [t for t in agent.tools if pip.permits_name(t["function"]["name"], host_tool_names)]
+            agent.valid_tool_names = {n for n in agent.valid_tool_names if pip.permits_name(n, host_tool_names)}
+            agent._pip_tool_grant = frozenset(allowed | agent.valid_tool_names)
+        elif proposal_only:
             # The same exact scope was used while constructing the native prompt.
             # The normal search bridge can defer current-message tools. A restricted
             # run cannot use that bridge, so expose its bounded raw schemas directly.
             from model_tools import get_tool_definitions
-            with proposal_only_scope(True, host_tools=host_tool_names, available_tools=allowed):
+            with proposal_only_scope(True, host_tools=host_tool_names, available_tools=allowed, pip_personal=pip_personal):
                 raw_tools = get_tool_definitions(enabled_toolsets=enabled_toolsets, quiet_mode=True, skip_tool_search_assembly=True)
             agent.tools = [tool for tool in raw_tools if tool["function"]["name"] in allowed]
             agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools}
@@ -3339,7 +3360,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     async def _handle_capabilities(self, request: "web.Request") -> "web.Response":
         """GET /v1/capabilities — the stable, machine-readable API surface for external UIs."""
         from hermes_cli.plugins import get_plugin_manager
-        plugin_capabilities = get_plugin_manager().api_capabilities(set(self._available_host_tools()))
+        host_tool_names = self._available_host_tools()
+        plugin_capabilities = get_plugin_manager().api_capabilities(set(host_tool_names))
+        pip_ready, pip_search_ready = (self._pip_personal_capabilities()
+                                      if plugin_capabilities.get("pawpilot_v3", {}).get("ready") is True
+                                      else (False, False))
 
         from gateway.public_room import ROOM_MEMORY_FEATURE, ROOM_RESEARCH_FEATURE, room_capability
         return web.json_response({
@@ -3363,6 +3388,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "live_proposal_only": True,
                 "host_tools_v1": True,
                 "pawpilot_runtime_v2": True,
+                "pip_personal_v1": pip_ready,
+                "pip_personal_tenant_tools_v1": False,
+                "pip_web_search_v1": pip_search_ready,
                 "squad_room_isolation": (room_capability() if self._public_room_config_supported() else None),
                 # A later policy never changes the declaration above: deployed
                 # platforms validate it with a strict schema.
@@ -3376,7 +3404,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "compact_host_tools": True,
                 "plugin_capabilities": plugin_capabilities,
                 "publication_ack_v1": bool(self._expected_api_key()),
-                "host_tool_names": self._available_host_tools(),
+                "host_tool_names": host_tool_names,
                 "run_clarify_response": True,
                 "cors": bool(self._cors_origins),
                 # Always advertised for feature-detection; enabled follows config.
@@ -3892,37 +3920,24 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return {}, _error_response("Request body must be a JSON object", 400)
         return body, None
 
-    async def _room_session_refusal(self, session_id) -> Optional["web.Response"]:
-        """Refuse a request that would run a shared room session as an ordinary chat.
+    async def _private_session_refusal(self, session_id, *, pip_session_id=None) -> Optional["web.Response"]:
+        """Check both the addressed session and its ancestry before loading its history."""
+        from gateway.public_room import private_session_error
 
-        The rule is the one of `POST /v1/runs` (`validate_room_request`): a
-        room session runs only with its room policy, on `POST /v1/room-runs`.
-        A room session holds text of other people. An ordinary turn on it
-        would give that text to an Agent with the owner's tools and private
-        context. Each entry that loads the history of a named session for an
-        ordinary Agent asks here first, before it reads the session. A session
-        that continues a room session (a fork, a compression child) is
-        refused in the same way.
-        """
-        from gateway.public_room import is_room_session
-
-        def refusal():
-            return web.json_response(_openai_error(
-                "Invalid isolated room request", code="invalid_room_policy"), status=400)
-
-        if is_room_session(session_id):
-            return refusal()
-        db = await self._ensure_session_db_async()
-        if db is None:
-            # Without a session store no entry loads a history.
-            return None
-        try:
-            continues_room = await asyncio.to_thread(is_room_session, session_id, db)
-        except Exception:
-            logger.exception("Room session check failed")
-            return web.json_response(_openai_error(
-                "Session database unavailable", code="session_db_unavailable"), status=503)
-        return refusal() if continues_room else None
+        error = private_session_error(session_id, pip_session_id=pip_session_id)
+        if error is None:
+            db = await self._ensure_session_db_async()
+            if db is None:
+                return None
+            try:
+                error = await asyncio.to_thread(private_session_error, session_id, db, pip_session_id=pip_session_id)
+            except Exception:
+                logger.exception("Restricted session check failed")
+                return self._session_db_unavailable()
+        if error is not None:
+            message, code = error
+            return web.json_response(_openai_error(message, code=code), status=400)
+        return None
 
     async def _get_existing_session_or_404(self, session_id: str) -> tuple[Optional[Dict[str, Any]], Optional["web.Response"]]:
         db = await self._ensure_session_db_async()
@@ -4170,10 +4185,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     async def _handle_fork_session(self, request: "web.Request") -> "web.Response":
         """POST /api/sessions/{session_id}/fork — branch via current SessionDB primitives."""
         source_id = request.match_info["session_id"]
-        # A fork would keep the history of a room session under an ordinary id.
-        room_refusal = await self._room_session_refusal(source_id)
-        if room_refusal is not None:
-            return room_refusal
+        # A fork inherits the tool policy of its source.
+        session_refusal = await self._private_session_refusal(source_id)
+        if session_refusal is not None:
+            return session_refusal
         source, err = await self._get_existing_session_or_404(source_id)
         if err:
             return err
@@ -4222,10 +4237,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if key_err is not None:
             return None, key_err
         session_id = request.match_info["session_id"]
-        # A room session runs only with its room policy (POST /v1/room-runs).
-        room_refusal = await self._room_session_refusal(session_id)
-        if room_refusal is not None:
-            return None, room_refusal
+        # Restricted sessions require their dedicated run policy.
+        session_refusal = await self._private_session_refusal(session_id)
+        if session_refusal is not None:
+            return None, session_refusal
         session, err = await self._get_existing_session_or_404(session_id)
         if err:
             return None, err
@@ -5318,6 +5333,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return []
         # Plugins register into the active profile's overlay, not the global table.
         return registry.get_tool_names_for_toolset("api_host_tools")
+
+    def _pip_personal_capabilities(self):
+        if not self._expected_api_key():
+            return False, False
+        from gateway.run import _load_gateway_config
+        from hermes_cli.tools_config import _get_platform_tools
+        from tools.pip_personal import capabilities
+        config = _load_gateway_config()
+        return capabilities(_get_platform_tools(config, "api_server"), config)
 
     def _validate_host_tools(self, names):
         if not self._expected_api_key() or not set(names) <= set(self._available_host_tools()):
