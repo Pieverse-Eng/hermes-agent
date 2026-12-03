@@ -823,7 +823,13 @@ async def _admit_run(self, request, pins, *, _api_server):
         try:
             owner_binding = verify_owner_request(request.headers, request.method, request.raw_path, gateway_session_key,
                                                   run_key=idempotency_key, body_sha256=hashlib.sha256(await request.read()).hexdigest())
-            owner_binding = replace(owner_binding, user_text=submitted_text)
+            # The signed host can append market context for inference. Tools that act
+            # on the owner's instructions must see only what the owner actually wrote.
+            authored = body.get("owner_authored_text", submitted_text)
+            if not isinstance(authored, str) or not authored or not (
+                    authored == submitted_text or submitted_text.startswith(authored + "\n\n")):
+                raise ValueError
+            owner_binding = replace(owner_binding, user_text=authored)
         except ValueError:
             return _json_error(_openai_error, "Owner authorization required", code="invalid_owner_proof", status=403)
     publication_ack = body.get("publication_ack", False)
