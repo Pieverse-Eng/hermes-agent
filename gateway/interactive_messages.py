@@ -10,7 +10,7 @@ from copy import deepcopy
 from typing import Callable, Literal, Optional
 from urllib.parse import urlsplit
 from pathlib import PurePosixPath
-from uuid import uuid4
+from uuid import UUID, uuid4
 import json
 from tools.execution_scope import proposal_only_scope
 
@@ -75,7 +75,7 @@ class InteractionContext(BaseModel):
     workflow_skills: list[str] = Field(default_factory=list, max_length=3)
     workflow_resources: list[WorkflowResource] = Field(default_factory=list, max_length=8)
     tool_disclosure: Optional[Literal['full', 'compact']] = None
-    execution_policy: Optional[Literal["proposal_only", "pawpilot"]] = None
+    execution_policy: Optional[Literal["proposal_only", "pawpilot", "instance_tools"]] = None
 
     @model_validator(mode="after")
     def bounded_host_data(self):
@@ -86,9 +86,9 @@ class InteractionContext(BaseModel):
         if self.workflow_skills and (self.version != 2 or len(set(self.workflow_skills)) != len(self.workflow_skills)
                                      or any(not 1 <= len(name) <= 128 for name in self.workflow_skills)):
             raise ValueError('Workflow skills require a bounded unique version-2 list')
-        if self.version == 1 and (self.mode is None or self.account_id is None or self.execution_policy == "pawpilot"):
+        if self.version == 1 and (self.mode is None or self.account_id is None or self.execution_policy not in (None, "proposal_only")):
             raise ValueError("Legacy interaction requires its original account scope")
-        if self.version == 2 and (self.execution_policy != "pawpilot" or self.mode is not None or self.account_id is not None or self.market_key is not None):
+        if self.version == 2 and (self.execution_policy not in ("pawpilot", "instance_tools") or self.mode is not None or self.account_id is not None or self.market_key is not None):
             raise ValueError("Version 2 separates page context from execution policy")
         if self.host_tools or self.serial_host_tools:
             if (self.version != 2 and not is_proposal_context(self.model_dump())) or len(set(self.host_tools)) != len(self.host_tools):
@@ -102,6 +102,19 @@ class InteractionContext(BaseModel):
             if len(encoded.encode("utf-8")) > 32768:
                 raise ValueError("Host context is too large")
         return self
+
+
+def validate_instance_tool_binding(body: dict, session_key: Optional[str], run_key: str) -> None:
+    """Owner extensions belong to one ordinary native conversation and one Platform Run."""
+    session_id = body.get("session_id")
+    if not isinstance(session_id, str) or session_id != session_key or not session_id.startswith("agent-chat-"):
+        raise ValueError("A matching Agent Chat session key is required")
+    suffix = session_id.removeprefix("agent-chat-")
+    if str(UUID(suffix)) != suffix or not run_key or body["interaction_context"].get("context_id") != run_key:
+        raise ValueError("Invalid owner session or run key")
+    other_continuation = ("conversation_history", "previous_response_id", "hosted_room_dispatch", "_room_execution_policy")
+    if not isinstance(body.get("input"), str) or any(field in body for field in other_continuation):
+        raise ValueError("An owner Run must continue its native session")
 
 
 def is_proposal_context(context: Optional[dict]) -> bool:

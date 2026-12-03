@@ -1089,6 +1089,10 @@ class OpenAICompatRoutesMixin:
             or await asyncio.to_thread(self._declared_conversation_session, gateway_session_key)
             or str(uuid.uuid4()))
         stream = _coerce_request_bool(body.get("stream"), default=False)
+        if stored_session_id or _declared_selected:
+            room_refusal = await self._room_session_refusal(session_id)
+            if room_refusal is not None:
+                return room_refusal
         route, agent_overrides, selection_error = self._select_request_route(
             body, session_id=session_id, gateway_session_key=gateway_session_key,
             model_alias=body.get("model"))

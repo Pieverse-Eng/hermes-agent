@@ -543,12 +543,10 @@ def _compute_tool_definitions(enabled_toolsets: Optional[List[str]] = None, disa
     try:
         from tools.tool_search import assemble_tool_defs, load_config as _load_ts_config
         ts_cfg = _load_ts_config()
-        if bound_host_tools():
+        if bound_host_tools() or "api_interactions" in (enabled_toolsets or ()):
             from dataclasses import replace
-            # These are already authorized and required by this Run's workflow.
-            # Keep their normal sanitized schemas eager instead of making the
-            # model search/describe/call them through another bridge. Other
-            # owner tools retain their configured disclosure and permissions.
+            # Native current-message delivery keeps the same schema when a Run
+            # adds or removes a Platform proxy. Only bound proxies join it.
             ts_cfg = replace(ts_cfg, always_visible_tools=(
                 ts_cfg.always_visible_tools | bound_host_tools()
                 | ({'send_message', 'clarify'} & available_tool_names)

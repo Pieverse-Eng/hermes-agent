@@ -710,6 +710,8 @@ async def run_internal_session_turn(self, *, session_id: str, text: str, profile
             if err is not None or not session:
                 raise RuntimeError(
                     f"internal wake target session {resolved!r} is not in the active profile store")
+            if await self._room_session_refusal(resolved) is not None:
+                raise RuntimeError("Room sessions require their authenticated run policy")
             history = await self._conversation_history_for_session(resolved)
             # Same route resolution as the HTTP self-post (/v1/chat/completions): a model_routes
             # alias for the virtual model applies to the wake turn too.
@@ -776,13 +778,20 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
     # The history grant of this Run, `(grant, path)`, or None: also from the
     # body only. The fingerprint holds it as a hash; nothing logs it.
     room_history = room_history_binding(body) if public_room else None
-    from gateway.interactive_messages import InteractionContext, is_proposal_context
+    from gateway.interactive_messages import InteractionContext, is_proposal_context, validate_instance_tool_binding
     interaction_context = None
+    instance_tools = False
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
     if body.get("interaction_context") is not None:
         try:
             interaction_context = InteractionContext.model_validate(
                 body["interaction_context"]
             ).model_dump(exclude_none=True, exclude_defaults=True)
+            instance_tools = interaction_context.get("execution_policy") == "instance_tools"
+            if instance_tools:
+                if not self._expected_api_key() or self._room_grant_token(request):
+                    return self._auth_failed_response()
+                validate_instance_tool_binding(body, gateway_session_key, idempotency_key)
         except (ValueError, TypeError):
             return _json_error(
                 _openai_error, "Invalid interaction_context", code="invalid_interaction_context", status=400)
@@ -801,7 +810,6 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
         v if isinstance(v, dict) else None for v in (
             (body.get("hosted_room_dispatch"), body.get("_room_execution_policy"))
             if isinstance(body, dict) else (None, None)))
-    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
     if len(idempotency_key) > 255 or any(ord(ch) < 33 or ord(ch) > 126 for ch in idempotency_key):
         return _json_error(
             _openai_error, "Idempotency-Key must be 1-255 visible ASCII characters",
@@ -954,6 +962,7 @@ async def _handle_runs(self, request: "web.Request", *, _api_server) -> "web.Res
             interactive_messages=True, public_room=public_room, room_policy=room_policy,
             room_history=room_history, host_tool_names=host_tool_names,
             proposal_only=is_proposal_context(interaction_context),
+            instance_tools=instance_tools,
             bound_business_tools=(interaction_context or {}).get("version") == 2,
             tool_disclosure=(interaction_context or {}).get("tool_disclosure") or "full"),
         request_profile=_api_server._api_request_profile.get(),
@@ -1041,8 +1050,11 @@ def _run_agent_sync(self, run: _RunLaunch, agent, approval_notify, *, _api_serve
             resets.append((set_current_session_key(run.approval_session_key), reset_current_session_key))
             # chat_id carries the raw session id like _run_agent() does; without it
             # tools.async_delegation sees no HERMES_SESSION_CHAT_ID and forces delegations sync.
+            # Plugins see the validated, rotation-stable owner conversation. The
+            # approval ContextVar above still routes each decision to its exact Run.
+            tool_session_key = run.gateway_session_key if agent_kwargs.get("instance_tools") else run.approval_session_key
             session_tokens = self._bind_api_server_session(
-                chat_id=session_id or "", session_key=run.approval_session_key, session_id=session_id or "",
+                chat_id=session_id or "", session_key=tool_session_key, session_id=session_id or "",
                 profile=run.request_profile or "",
                 browser_control_principal=run.browser_control_principal,
                 browser_control_transport_family=run.browser_control_transport_family,

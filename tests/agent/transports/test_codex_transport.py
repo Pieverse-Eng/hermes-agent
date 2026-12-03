@@ -1007,7 +1007,7 @@ class TestCodexBuildKwargs:
         import agent.transports.codex as codex_mod
 
         monkeypatch.setattr(codex_mod, "_openai_prefers_native_web_search", lambda: True)
-        kw = transport.build_kwargs(
+        request = dict(
             model="gpt-5.6-sol",
             messages=[{"role": "user", "content": "Find current prices."}],
             tools=[
@@ -1026,12 +1026,19 @@ class TestCodexBuildKwargs:
             ],
             is_codex_backend=True,
         )
+        kw = transport.build_kwargs(**request)
         tools = kw.get("tools", [])
         assert any(t.get("type") == "web_search" for t in tools), tools
         names = [t.get("name") for t in tools if t.get("type") == "function"]
         assert "web_search" not in names
         assert "read_file" in names
         assert "web_extract" in names
+        proxy = {"type": "function", "function": {"name": "host_quote", "description": "Quote",
+                 "parameters": {"type": "object", "properties": {}}}}
+        monkeypatch.setattr("tools.execution_scope.bound_host_tools", lambda: {"host_quote"})
+        extended = transport.build_kwargs(**{**request, "tools": [*request["tools"], proxy]})["tools"]
+        assert extended[:-1] == tools
+        assert extended[-1]["name"] == "host_quote"
 
     def test_openai_native_not_selected_keeps_client_web_search(self, transport, monkeypatch):
         """A Codex turn that has not selected ``openai-native`` keeps Hermes

@@ -227,9 +227,18 @@ def _alias_wire_tools(
     def is_client_web_search(t: Any) -> bool:
         return isinstance(t, dict) and t.get("name") == "web_search"
 
+    def with_native_search() -> list:
+        from tools.execution_scope import bound_host_tools
+        swapped = [t for t in response_tools if not is_client_web_search(t)] + [{"type": "web_search"}]
+        host_names = bound_host_tools()
+        if host_names:
+            # Keep the server-side replacement in the shared prefix before per-Run proxies.
+            swapped.sort(key=lambda t: isinstance(t, dict) and t.get("name") in host_names)
+        return swapped
+
     if is_xai_responses and response_tools and any(is_client_web_search(t) for t in response_tools):
         if _xai_prefers_native_web_search():
-            response_tools = [t for t in response_tools if not is_client_web_search(t)] + [{"type": "web_search"}]
+            response_tools = with_native_search()
         else:
             response_tools = [
                 {**t, "name": _XAI_CLIENT_WEB_SEARCH_ALIAS} if is_client_web_search(t) else t for t in response_tools
@@ -241,7 +250,7 @@ def _alias_wire_tools(
     # client tool untouched, so an endpoint that cannot host the built-in never breaks.
     if is_codex_backend and response_tools and any(is_client_web_search(t) for t in response_tools):
         if _openai_prefers_native_web_search():
-            response_tools = [t for t in response_tools if not is_client_web_search(t)] + [{"type": "web_search"}]
+            response_tools = with_native_search()
     # OpenCode Responses backends reserve web_search / search_files as function names (HTTP 400 "custom
     # function name 'X' is reserved", #85589). Alias them on the wire; normalize_response maps them back.
     if response_tools and _is_opencode_responses_backend(params):

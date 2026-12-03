@@ -2271,7 +2271,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         room_dispatch: Optional[Dict[str, Any]] = None,
         room_execution_policy: Optional[Dict[str, Any]] = None,
         interactive_messages: bool = False, proposal_only: bool = False,
-        host_tool_names: tuple[str, ...] = (), bound_business_tools: bool = False,
+        host_tool_names: tuple[str, ...] = (), bound_business_tools: bool = False, instance_tools: bool = False,
         tool_disclosure: str = 'full', public_room: bool = False, room_policy: Optional[str] = None,
         room_memory: Any = None, room_history: Any = None) -> Any:
         """Create an AIAgent from the gateway runtime config + platform toolsets.
@@ -2388,6 +2388,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "memory_manager": self._memory_sessions.checkout(session_id),
             **({"skip_memory": True, "skip_context_files": True, "load_soul_identity": False}
                if public_room else {})}
+        if instance_tools:
+            # Preserve per-tool denies even when an enabled composite also includes the tool.
+            from agent.skill_utils import parse_config_string_list
+            agent_kwargs["disabled_toolsets"] = parse_config_string_list(
+                (user_config.get("agent") or {}).get("disabled_toolsets"))
         if request_service_tier is not _REQUEST_OPTION_MISSING:
             agent_kwargs["service_tier"] = request_service_tier
         from tools.execution_scope import (
@@ -2411,7 +2416,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             agent.tools = [tool for tool in raw_tools if tool["function"]["name"] in room_tools]
             agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools}
             agent._skip_mcp_refresh = True
-        if bound_business_tools:
+        if bound_business_tools and not instance_tools:
             # Native assembly already keeps bound proxies/current delivery eager
             # and sanitized. Do not append a second unsanitized catalog here.
             agent._skip_mcp_refresh = True
@@ -3338,11 +3343,24 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     @_require_auth
     async def _handle_capabilities(self, request: "web.Request") -> "web.Response":
         """GET /v1/capabilities — the stable, machine-readable API surface for external UIs."""
+        # Tool selection and availability may refresh provider entitlements over HTTP.
+        return web.json_response(await asyncio.to_thread(self._capabilities_payload))
+
+    def _capabilities_payload(self) -> dict:
         from hermes_cli.plugins import get_plugin_manager
-        plugin_capabilities = get_plugin_manager().api_capabilities(set(self._available_host_tools()))
+        from gateway.run import _load_gateway_config
+        from gateway.platforms.api_server_search import api_server_search_ready
+        from hermes_cli.tools_config import _get_platform_tools
+        from agent.skill_utils import parse_config_string_list
+
+        config = _load_gateway_config()
+        enabled = _get_platform_tools(config, "api_server")
+        disabled = parse_config_string_list((config.get("agent") or {}).get("disabled_toolsets"))
+        host_tool_names = self._available_host_tools(enabled)
+        plugin_capabilities = get_plugin_manager().api_capabilities(set(host_tool_names))
 
         from gateway.public_room import ROOM_MEMORY_FEATURE, ROOM_RESEARCH_FEATURE, room_capability
-        return web.json_response({
+        return {
             "object": "hermes.api_server.capabilities", "platform": "hermes-agent",
             "model": self._model_name,
             "auth": {"type": "bearer", "required": bool(self._api_key)},
@@ -3362,6 +3380,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "paper_proposal_only": True,
                 "live_proposal_only": True,
                 "host_tools_v1": True,
+                "instance_tool_extensions_v1": bool(self._expected_api_key()),
+                "web_search_v1": api_server_search_ready(enabled, disabled),
                 "pawpilot_runtime_v2": True,
                 "squad_room_isolation": (room_capability() if self._public_room_config_supported() else None),
                 # A later policy never changes the declaration above: deployed
@@ -3376,7 +3396,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "compact_host_tools": True,
                 "plugin_capabilities": plugin_capabilities,
                 "publication_ack_v1": bool(self._expected_api_key()),
-                "host_tool_names": self._available_host_tools(),
+                "host_tool_names": host_tool_names,
                 "run_clarify_response": True,
                 "cors": bool(self._cors_origins),
                 # Always advertised for feature-detection; enabled follows config.
@@ -3399,7 +3419,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         "local_vps": "websocket-subprotocol-ticket",
                         "cloud": "authenticated-gateway-rpc"}}},
             "endpoints": {name: {"method": m, "path": p} for name, (m, p) in _CAPABILITY_ENDPOINTS},
-        })
+        }
 
     # -- Browser-extension control (authenticated local/VPS API) ----------------------
 
@@ -5308,13 +5328,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     # -- Authenticated host tools (Pieverse) ------------------------------------------
 
-    def _available_host_tools(self):
+    def _available_host_tools(self, enabled=None):
         if not self._expected_api_key():
             return []
         from hermes_cli.tools_config import _get_platform_tools
         from gateway.run import _load_gateway_config
         from tools.registry import registry
-        if "api_host_tools" not in _get_platform_tools(_load_gateway_config(), "api_server"):
+        if enabled is None:
+            enabled = _get_platform_tools(_load_gateway_config(), "api_server")
+        if "api_host_tools" not in enabled:
             return []
         # Plugins register into the active profile's overlay, not the global table.
         return registry.get_tool_names_for_toolset("api_host_tools")

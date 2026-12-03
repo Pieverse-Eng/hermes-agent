@@ -92,6 +92,13 @@ def test_t20880_tool_heavy_native_loop_reproduction():
 
 
 class TestPromptCachePlan:
+    def test_run_bound_proxy_preserves_native_anthropic_cache_prefix(self, monkeypatch):
+        tools = _tool_heavy_native_tools()
+        plain = build_prompt_cache_plan([], tools[:-1], native_anthropic=True, direct_native_tool_cache=True)
+        monkeypatch.setattr("tools.execution_scope.bound_host_tools", lambda: {tools[-1]["function"]["name"]})
+        extended = build_prompt_cache_plan([], tools, native_anthropic=True, direct_native_tool_cache=True)
+        assert extended.tools == [*plain.tools, tools[-1]]
+
     def test_copies_sections_and_keeps_canonical_tools_plain(self):
         import copy
 
