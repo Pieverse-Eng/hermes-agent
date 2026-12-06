@@ -5386,15 +5386,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 raise ValueError("Invalid result")
         except (ValueError, TypeError, RecursionError):
             return web.json_response(_openai_error("Invalid host result"), status=400)
-        from gateway.host_tools import HostCallInactive
+        from gateway.host_tools import HostCallInactive, HostCallSettled
         try:
             broker.resolve(request.match_info["call_id"], body["requestHash"], body["result"])
         except HostCallInactive:
             return web.json_response(_openai_error("Call no longer active", code="host_call_inactive"), status=410)
         except LookupError:
             return web.json_response(_openai_error("Call no longer pending"), status=404)
+        except HostCallSettled:
+            return web.json_response(_openai_error("Call already settled with a different result", code="host_call_settled"), status=409)
         except (ValueError, TypeError, RecursionError):
-            return web.json_response(_openai_error("Conflicting or invalid call result"), status=409)
+            return web.json_response(_openai_error("Conflicting or invalid call result", code="host_call_conflict"), status=409)
         return web.json_response({"resolved": True})
 
     async def _sweep_orphaned_runs(self) -> None:

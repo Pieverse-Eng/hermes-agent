@@ -29,6 +29,10 @@ class HostCallInactive(LookupError):
     """Known authenticated call finished; a late result must not reenter the model."""
 
 
+class HostCallSettled(ValueError):
+    """Same call_id and request_hash already settled with a different reply."""
+
+
 class HostToolBroker:
     def __init__(self, run_id, names, publish, *, serial_tools=(), timeout=15, recovery_run_id=None):
         self.run_id = run_id
@@ -109,14 +113,14 @@ class HostToolBroker:
                 if settled["reply"] is None or settled.get("inactive", False):
                     raise HostCallInactive("Host call is no longer active")
                 if settled["reply"] != normalized:
-                    raise ValueError("Conflicting host result")
+                    raise HostCallSettled("Conflicting host result")
                 return False
             if entry["hash"] != request_hash:
                 raise ValueError("Invalid host call result")
             if self._closed or entry.get("inactive", False):
                 raise HostCallInactive("Host call is no longer active")
             if entry["reply"] is not None and entry["reply"] != normalized:
-                raise ValueError("Conflicting host result")
+                raise HostCallSettled("Conflicting host result")
             entry["reply"] = normalized
             entry["event"].set()
             return True

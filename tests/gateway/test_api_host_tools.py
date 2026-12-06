@@ -350,3 +350,43 @@ async def test_runs_accept_more_than_eight_registered_host_tools_and_still_rejec
             })
             assert bad.status == 400, await bad.text()
             assert (await bad.json())["error"]["code"] == "host_tools_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_host_result_distinguishes_settled_reply_from_hash_conflict(host_plugin):
+    from gateway.host_tools import HostToolBroker
+
+    adapter = _make_adapter("test-key")
+    headers = {"Authorization": "Bearer test-key"}
+    events = []
+    broker = HostToolBroker("settled-run", [host_plugin], events.append, timeout=1.0)
+    adapter._run_host_tools["settled-run"] = broker
+    adapter._run_owners["settled-run"] = adapter._run_idempotency_scope_for_key("test-key") if hasattr(adapter, "_run_idempotency_scope_for_key") else "api-key:test-key"
+    try:
+        caller = asyncio.get_running_loop().run_in_executor(None, broker.call, host_plugin, {"q": "a"})
+        while not events:
+            await asyncio.sleep(0.01)
+        event = events[0]
+        route = f"/v1/runs/settled-run/host-tools/{event['callId']}/result"
+        ready = {"requestHash": event["requestHash"], "result": {"status": "ready", "data": {"ok": True}}}
+        blocked = {"requestHash": event["requestHash"], "result": {"status": "blocked", "reason": "NOT_CONNECTED"}}
+        wrong_hash = {"requestHash": "wrong-hash", "result": {"status": "blocked", "reason": "NOT_CONNECTED"}}
+
+        async with TestClient(TestServer(_interactive_app(adapter))) as client:
+            adapter._run_owners["settled-run"] = adapter._run_idempotency_scope(
+                type("Req", (), {"headers": headers})()
+            )
+            assert (await client.post(route, headers=headers, json=ready)).status == 200
+            await caller
+
+            # Same callId + same requestHash + different reply -> 409 host_call_settled
+            settled_resp = await client.post(route, headers=headers, json=blocked)
+            assert settled_resp.status == 409, await settled_resp.text()
+            assert (await settled_resp.json())["error"]["code"] == "host_call_settled"
+
+            # Same callId + wrong requestHash -> 409 host_call_conflict (never host_call_settled)
+            conflict_resp = await client.post(route, headers=headers, json=wrong_hash)
+            assert conflict_resp.status == 409, await conflict_resp.text()
+            assert (await conflict_resp.json())["error"]["code"] == "host_call_conflict"
+    finally:
+        broker.close()
