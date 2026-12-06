@@ -260,5 +260,93 @@ async def test_capabilities_advertise_host_tools_registered_by_a_loaded_plugin(t
         async with TestClient(TestServer(_interactive_app(_make_adapter("test-key")))) as client:
             caps = await (await client.get("/v1/capabilities", headers={"Authorization": "Bearer test-key"})).json()
         assert caps["features"]["host_tool_names"] == ["plugin_host_read"]
+        assert caps["features"]["host_tools_unbounded"] is True
     finally:
         registry.deregister("plugin_host_read", scope=registry.current_scope_key())
+
+
+def test_interaction_context_allows_more_than_eight_unique_host_tools():
+    from pydantic import ValidationError
+    from gateway.interactive_messages import InteractionContext
+
+    tools = [f"host_tool_{i}" for i in range(12)]
+    serial = tools[:10]
+    parsed = InteractionContext.model_validate({
+        "version": 2,
+        "execution_policy": "instance_tools",
+        "context_id": "run-12-tools",
+        "host_tools": tools,
+        "serial_host_tools": serial,
+    })
+    assert parsed.host_tools == tools
+    assert parsed.serial_host_tools == serial
+
+    with pytest.raises(ValidationError):
+        InteractionContext.model_validate({
+            "version": 2,
+            "execution_policy": "instance_tools",
+            "host_tools": [*tools, tools[0]],
+        })
+    with pytest.raises(ValidationError):
+        InteractionContext.model_validate({
+            "version": 2,
+            "execution_policy": "instance_tools",
+            "host_tools": tools,
+            "serial_host_tools": [tools[0], tools[0]],
+        })
+    with pytest.raises(ValidationError):
+        InteractionContext.model_validate({
+            "version": 2,
+            "execution_policy": "instance_tools",
+            "host_tools": tools,
+            "serial_host_tools": ["not_in_host_tools"],
+        })
+
+
+@pytest.mark.asyncio
+async def test_runs_accept_more_than_eight_registered_host_tools_and_still_reject_unregistered(monkeypatch):
+    from tools.registry import ToolRegistry
+
+    isolated = ToolRegistry()
+    tools = [f"host_tool_{i}" for i in range(12)]
+    for name in tools:
+        isolated.register(
+            name=name,
+            toolset="api_host_tools",
+            schema={"name": name, "parameters": {"type": "object", "properties": {}}},
+            handler=lambda *a, **kw: pytest.fail("Native fallback must never execute"),
+        )
+        monkeypatch.setitem(registry._tools, name, isolated._tools[name])
+    monkeypatch.setattr("hermes_cli.tools_config._get_platform_tools", lambda *a: ["api_host_tools", "skills"])
+
+    adapter = _make_adapter("test-key")
+    headers = {"Authorization": "Bearer test-key"}
+    class NoopAgent:
+        session_prompt_tokens = session_completion_tokens = session_total_tokens = 0
+        valid_tool_names = set(tools)
+        def run_conversation(self, **kwargs):
+            return {"final_response": "done"}
+
+    with patch.object(adapter, "_create_agent", return_value=NoopAgent()):
+        async with TestClient(TestServer(_interactive_app(adapter))) as client:
+            ok = await client.post("/v1/runs", headers=headers, json={
+                "input": "Read",
+                "interaction_context": {
+                    **context(),
+                    "host_tools": tools,
+                    "serial_host_tools": tools[:9],
+                },
+            })
+            assert ok.status == 202, await ok.text()
+            run_id = (await ok.json())["run_id"]
+            await settle(adapter, run_id)
+
+            bad = await client.post("/v1/runs", headers=headers, json={
+                "input": "Read",
+                "interaction_context": {
+                    **context(),
+                    "host_tools": [*tools[:11], "unregistered_tool"],
+                },
+            })
+            assert bad.status == 400, await bad.text()
+            assert (await bad.json())["error"]["code"] == "host_tools_unavailable"

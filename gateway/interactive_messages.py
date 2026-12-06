@@ -70,8 +70,8 @@ class InteractionContext(BaseModel):
     market_key: Optional[str] = Field(default=None, min_length=1, max_length=512)
     context_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
     host_data: Optional[dict] = None
-    host_tools: list[str] = Field(default_factory=list, max_length=8)
-    serial_host_tools: list[str] = Field(default_factory=list, max_length=8)
+    host_tools: list[str] = Field(default_factory=list)
+    serial_host_tools: list[str] = Field(default_factory=list)
     workflow_skills: list[str] = Field(default_factory=list, max_length=3)
     workflow_resources: list[WorkflowResource] = Field(default_factory=list, max_length=8)
     tool_disclosure: Optional[Literal['full', 'compact']] = None
@@ -95,6 +95,8 @@ class InteractionContext(BaseModel):
                 raise ValueError("Host tools require a unique proposal-only manifest")
             if any(not name.isidentifier() or len(name) > 64 for name in self.host_tools):
                 raise ValueError("Invalid host tool name")
+            if len(set(self.serial_host_tools)) != len(self.serial_host_tools):
+                raise ValueError("Duplicate serialized host tool")
             if not set(self.serial_host_tools) <= set(self.host_tools):
                 raise ValueError("Unknown serialized host tool")
         if self.host_data is not None:
