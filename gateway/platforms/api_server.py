@@ -3390,6 +3390,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "paper_proposal_only": True,
                 "live_proposal_only": True,
                 "host_tools_v1": True,
+                "host_tools_unbounded": True,
                 **dict.fromkeys(("owner_chat_binding_v1", "owner_chat_attachments_v1", "owner_chat_reactions_v1"),
                                 bool(self._expected_api_key()) and owner_chat_available()),
                 "instance_tool_extensions_v1": bool(self._expected_api_key()),
