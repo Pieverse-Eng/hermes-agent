@@ -854,6 +854,30 @@ class SessionSchemaMixin:
             "FROM gateway_routing_legacy_pk ORDER BY updated_at ASC",
         )
 
+    def _heal_pending_session_purges_pk(self, cursor: sqlite3.Cursor) -> None:
+        """Rebuild ``pending_session_purges`` when its PRIMARY KEY is the single-column
+        ``(session_id)`` instead of composite ``(operation_id, session_id)``."""
+        pk_cols = self._live_pk_columns(cursor, "pending_session_purges")
+        if pk_cols is None or pk_cols == ["operation_id", "session_id"]:
+            return
+        logger.info(
+            "pending_session_purges has legacy primary key %r; rebuilding with composite (operation_id, session_id) key",
+            pk_cols,
+        )
+        self._rebuild_table(
+            cursor, "pending_session_purges", "pending_session_purges_legacy_pk",
+            """CREATE TABLE pending_session_purges (
+    operation_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL,
+    root_session_id TEXT,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (operation_id, session_id)
+)""",
+            "INSERT OR REPLACE INTO pending_session_purges (operation_id, session_id, root_session_id, created_at) "
+            "SELECT COALESCE(operation_id, ''), session_id, root_session_id, created_at "
+            "FROM pending_session_purges_legacy_pk ORDER BY created_at ASC",
+        )
+
     def _heal_session_model_usage_pk(self, cursor: sqlite3.Cursor) -> None:
         """Rebuild ``session_model_usage`` when its PRIMARY KEY lacks ``task``: installs already at
         v22+ when ``task`` landed carry the 5-column PK, the reconciler ADDs ``task`` but
@@ -933,6 +957,7 @@ class SessionSchemaMixin:
         # Column reconciliation, then the two table-shape repairs ADD COLUMN cannot express.
         self._reconcile_columns(cursor)
         self._heal_gateway_routing_pk(cursor)
+        self._heal_pending_session_purges_pk(cursor)
         # Rebuild session_model_usage if its PRIMARY KEY lacks the ``task`` column (5-column PK on installs
         # already at v22+ when the column landed — the version-gated rebuild is unreachable there, #73823).
         # Same PK-rebuild constraint as gateway_routing above.
