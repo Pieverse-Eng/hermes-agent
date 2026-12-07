@@ -37,8 +37,8 @@ from hermes_state_health import (
 )
 from hermes_state_errors import (
     _DELETED_WAL_GENERATION_MSG, _DISK_IO_ERROR_MARKER, _STATE_DB_CORRUPT_MSG, _STATE_DB_GENERATION_KEY,
-    _STATE_DB_REPLACED_MSG, DeletedWalGenerationError, SessionCompressionInProgressError, StateDbCorruptError,
-    StateDbReplacedError, _is_no_more_rows, classify_persistence_error, is_malformed_db_error,
+    _STATE_DB_REPLACED_MSG, DeletedWalGenerationError, SessionCompressionInProgressError, SessionFileRemovalError,
+    StateDbCorruptError, StateDbReplacedError, _is_no_more_rows, classify_persistence_error, is_malformed_db_error,
     is_malformed_schema_error, is_sqlite_lock_error,
 )
 from hermes_state_guard import (
@@ -1453,6 +1453,18 @@ class SessionDB(
                     logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
         except Exception as exc:
             logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
+
+    def _checkpoint_wal_truncate(self) -> None:
+        """Run ``PRAGMA wal_checkpoint(TRUNCATE)`` after destructive deletes/purges so
+        removed transcript bytes do not linger in ``state.db-wal``."""
+        if self.read_only or self._quarantine_reason() is not None:
+            return
+        with self._lock:
+            if self._conn is None:
+                return
+            if self._wal_lock_guard:
+                _lockguard.hold(self.db_path, self._wal_lock_guard)
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
 
     def __enter__(self) -> "SessionDB":
         """``with SessionDB(path) as db:`` closes on exit; owners must release deterministically.

@@ -6,10 +6,11 @@ import glob
 import json
 import logging
 import re
+import shutil
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from agent.session_activity import (
     ActivityProvenance, bound_activity_description, normalize_activity_provenance,
@@ -21,6 +22,7 @@ from hermes_state_common import (
     _sql_json_extract, _sql_session_last_active, _sql_session_last_active_by_id, escape_like as _escape_like,
     _SQL_IN_CHUNK, _id_chunks, _placeholders as _session_ids_placeholders,
 )
+from hermes_state_errors import SessionFileRemovalError
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
@@ -167,6 +169,193 @@ def _delete_delegate_children(conn, parent_ids: List[str]) -> List[str]:
         conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
         conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
     return ids
+
+
+_RESET_END_REASONS_SET = frozenset(_RESET_END_REASONS)
+
+
+def _table_exists(conn, table_name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (table_name,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _is_reset_edge(child_row, parent_row) -> bool:
+    """True when *child_row* started a fresh conversation across a reset boundary from *parent_row*."""
+    mc = _parse_model_config(child_row["model_config"])
+    if mc.get("_reset_from"):
+        return True
+    if parent_row is None:
+        return False
+    if parent_row["end_reason"] in _RESET_END_REASONS_SET:
+        child_key = child_row["session_key"]
+        parent_key = parent_row["session_key"]
+        if child_key and child_key == parent_key:
+            return True
+    return False
+
+
+def _expand_session_lineage_conn(conn, seed_ids: Sequence[str]) -> List[str]:
+    """Walk full session lineage from *seed_ids* across compaction continuations,
+    forks/branches, and delegate subagent children (recursively in both directions),
+    stopping at reset boundaries (``_reset_from`` / ``_RESET_END_REASONS``)."""
+    found: Set[str] = {sid.strip() for sid in (seed_ids or ()) if isinstance(sid, str) and sid.strip()}
+    if not found:
+        return []
+    df = _delegate_from_json()
+    bf = _sql_json_extract("model_config", "$._branched_from")
+    frontier: List[str] = sorted(found)
+
+    while frontier:
+        next_frontier: List[str] = []
+
+        # 1. Walk UPWARD via parent_session_id / _branched_from across compression & branch chains.
+        frontier_rows: Dict[str, Any] = {}
+        parent_candidates: Set[str] = set()
+        for chunk in _id_chunks(frontier):
+            ph = _session_ids_placeholders(chunk)
+            for row in conn.execute(
+                f"SELECT id, parent_session_id, end_reason, model_config, session_key "
+                f"FROM sessions WHERE id IN ({ph})",
+                chunk,
+            ).fetchall():
+                frontier_rows[row["id"]] = row
+                pid = row["parent_session_id"]
+                if pid and pid not in found:
+                    parent_candidates.add(pid)
+                mc = _parse_model_config(row["model_config"])
+                bf_id = mc.get("_branched_from")
+                if isinstance(bf_id, str) and bf_id.strip() and bf_id.strip() not in found:
+                    parent_candidates.add(bf_id.strip())
+
+        if parent_candidates:
+            parent_rows: Dict[str, Any] = {}
+            for chunk in _id_chunks(sorted(parent_candidates)):
+                ph = _session_ids_placeholders(chunk)
+                for prow in conn.execute(
+                    f"SELECT id, end_reason, session_key FROM sessions WHERE id IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    parent_rows[prow["id"]] = prow
+
+            for row in frontier_rows.values():
+                mc = _parse_model_config(row["model_config"])
+                bf_id = mc.get("_branched_from")
+                if isinstance(bf_id, str) and bf_id.strip():
+                    bf_clean = bf_id.strip()
+                    if bf_clean not in found and bf_clean in parent_rows:
+                        found.add(bf_clean)
+                        next_frontier.append(bf_clean)
+                pid = row["parent_session_id"]
+                if not pid or pid in found:
+                    continue
+                prow = parent_rows.get(pid)
+                if prow is None or _is_reset_edge(row, prow):
+                    continue
+                if (
+                    prow["end_reason"] in ("compression", "branched")
+                    or row["end_reason"] in ("compression", "branched")
+                    or mc.get("_branched_from") == pid
+                ):
+                    found.add(pid)
+                    next_frontier.append(pid)
+
+        # 2. Walk DOWNWARD via parent_session_id (compression continuations + forks/branches),
+        #    _branched_from, and _delegate_from recursively.
+        for chunk in _id_chunks(frontier, max(1, _SQL_IN_CHUNK // 3)):
+            ph = _session_ids_placeholders(chunk)
+            rows = conn.execute(
+                f"SELECT id, parent_session_id, end_reason, model_config, session_key "
+                f"FROM sessions WHERE parent_session_id IN ({ph}) "
+                f"OR {bf} IN ({ph}) OR {df} IN ({ph})",
+                chunk + chunk + chunk,
+            ).fetchall()
+            for crow in rows:
+                cid = crow["id"]
+                if not cid or cid in found:
+                    continue
+                mc = _parse_model_config(crow["model_config"])
+                if mc.get("_delegate_from") in found or mc.get("_branched_from") in found:
+                    found.add(cid)
+                    next_frontier.append(cid)
+                    continue
+                pid = crow["parent_session_id"]
+                prow = frontier_rows.get(pid) if pid else None
+                if prow is not None and _is_reset_edge(crow, prow):
+                    continue
+                found.add(cid)
+                next_frontier.append(cid)
+
+        frontier = next_frontier
+
+    return sorted(found)
+
+
+def _remove_single_session_files(
+    sessions_dir: Optional[Path],
+    session_id: str,
+    *,
+    strict_files: bool = False,
+    hermes_home: Optional[Path] = None,
+) -> Tuple[bool, List[str]]:
+    """Remove ``<id>.json``/``.jsonl``, gateway ``request_dump_<id>_*.json``, and
+    ``cache/pip-attachments/<id>`` (when present). Returns ``(removed_any, failed_files)``."""
+    if not session_id or "/" in session_id or "\\" in session_id or session_id in (".", ".."):
+        return False, []
+    removed_any = False
+    failed_files: List[str] = []
+
+    if sessions_dir is not None:
+        sdir = Path(sessions_dir)
+        targets = [sdir / f"{session_id}{suffix}" for suffix in (".json", ".jsonl")]
+        try:
+            # glob.escape: a session id carrying ``[`` / ``?`` / ``*`` is a PATTERN otherwise, so the
+            # dump sweep either matches nothing or matches another session's files.
+            targets.extend(sdir.glob(f"request_dump_{glob.escape(session_id)}_*.json"))
+        except OSError:
+            if strict_files:
+                failed_files.append(str(sdir))
+        for p in targets:
+            try:
+                existed = p.exists() or p.is_symlink()
+            except OSError:
+                existed = True
+            try:
+                p.unlink(missing_ok=True)
+                if existed:
+                    removed_any = True
+            except OSError:
+                if strict_files:
+                    failed_files.append(str(p))
+
+    base_home = Path(hermes_home) if hermes_home is not None else (
+        Path(sessions_dir).parent
+        if sessions_dir is not None and Path(sessions_dir).name == "sessions"
+        else None
+    )
+    if base_home is not None:
+        attach_path = base_home / "cache" / "pip-attachments" / session_id
+        try:
+            is_link = attach_path.is_symlink()
+            is_file = not is_link and attach_path.is_file()
+            is_dir = not is_link and not is_file and attach_path.is_dir()
+            if is_link or is_file:
+                attach_path.unlink(missing_ok=True)
+                removed_any = True
+            elif is_dir:
+                shutil.rmtree(attach_path)
+                removed_any = True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            if strict_files:
+                failed_files.append(str(attach_path))
+
+    return removed_any, failed_files
 
 
 # Lifecycle statuses surfaced by session pickers; classified from the final
@@ -1521,23 +1710,112 @@ class SessionSessionsMixin:
         return self._is_explicit_fork_child_row(session), str(session.get("source") or "").strip()
 
     @staticmethod
-    def _remove_session_files(sessions_dir: Optional[Path], session_id: str) -> None:
-        """Remove ``<id>.json``/``.jsonl`` and gateway ``request_dump_<id>_*.json``; OSError is swallowed
-        so a filesystem hiccup never blocks a DB operation."""
-        if sessions_dir is None:
-            return
-        targets = [sessions_dir / f"{session_id}{suffix}" for suffix in (".json", ".jsonl")]
-        try:
-            # glob.escape: a session id carrying ``[`` / ``?`` / ``*`` is a PATTERN otherwise, so the
-            # dump sweep either matches nothing or matches another session's files.
-            targets.extend(sessions_dir.glob(f"request_dump_{glob.escape(session_id)}_*.json"))
-        except OSError:
-            pass
-        for p in targets:
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+    def _remove_session_files(
+        sessions_dir: Optional[Path],
+        session_id: str,
+        *,
+        strict_files: bool = False,
+        hermes_home: Optional[Path] = None,
+    ) -> None:
+        """Remove ``<id>.json``/``.jsonl``, gateway ``request_dump_<id>_*.json``, and
+        ``cache/pip-attachments/<id>``. When ``strict_files=False`` (default), ``OSError`` is
+        swallowed so a filesystem hiccup never blocks a DB operation; when ``strict_files=True``,
+        collects all failed paths and raises :class:`SessionFileRemovalError`."""
+        _, failed_files = _remove_single_session_files(
+            sessions_dir, session_id, strict_files=strict_files, hermes_home=hermes_home,
+        )
+        if strict_files and failed_files:
+            raise SessionFileRemovalError(failed_files)
+
+    def find_sessions_by_tools(self, tool_names: Sequence[str]) -> List[str]:
+        """Return sorted distinct session IDs that invoked any tool in *tool_names*,
+        checking both ``messages.tool_name`` and JSON-parsed ``messages.tool_calls`` entries."""
+        wanted = {t.strip() for t in (tool_names or ()) if isinstance(t, str) and t.strip()}
+        if not wanted:
+            return []
+        matched: Set[str] = set()
+        with self._read_ctx() as conn:
+            for chunk in _id_chunks(sorted(wanted)):
+                ph = _session_ids_placeholders(chunk)
+                for row in conn.execute(
+                    f"SELECT DISTINCT session_id FROM messages WHERE tool_name IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    if row["session_id"]:
+                        matched.add(row["session_id"])
+            for row in conn.execute(
+                "SELECT session_id, tool_calls FROM messages "
+                "WHERE tool_calls IS NOT NULL AND tool_calls != ''"
+            ).fetchall():
+                sid = row["session_id"]
+                if not sid or sid in matched:
+                    continue
+                raw_tc = row["tool_calls"]
+                try:
+                    parsed = json.loads(raw_tc) if isinstance(raw_tc, str) else raw_tc
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                entries = (
+                    parsed if isinstance(parsed, list)
+                    else ([parsed] if isinstance(parsed, dict) else [])
+                )
+                for tc in entries:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function")
+                    name = (fn.get("name") if isinstance(fn, dict) else None) or tc.get("name")
+                    if isinstance(name, str) and name.strip() in wanted:
+                        matched.add(sid)
+                        break
+        return sorted(matched)
+
+    def expand_session_lineage(self, seed_ids: Sequence[str]) -> List[str]:
+        """Walk full session lineage from *seed_ids* across compaction continuations,
+        forks/branches, and delegate subagent children (recursively in both directions)."""
+        with self._read_ctx() as conn:
+            return _expand_session_lineage_conn(conn, seed_ids)
+
+    def _delete_session_rows_in_txn(
+        self, conn, existing_ids: List[str], all_target_ids: Sequence[str],
+    ) -> None:
+        """Delete messages, compression_locks, gateway_routing, and sessions for *existing_ids*
+        inside an active write transaction. Messages are deleted BEFORE sessions so FTS5
+        AFTER DELETE triggers (including messages_fts_trigram_delete) fire cleanly."""
+        target_set = set(all_target_ids) | set(existing_ids)
+        if existing_ids:
+            for chunk in _id_chunks(existing_ids):
+                ph = _session_ids_placeholders(chunk)
+                conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
+        if target_set and _table_exists(conn, "compression_locks"):
+            for chunk in _id_chunks(sorted(target_set)):
+                ph = _session_ids_placeholders(chunk)
+                conn.execute(f"DELETE FROM compression_locks WHERE session_id IN ({ph})", chunk)
+        if target_set and _table_exists(conn, "gateway_routing"):
+            doomed_routing: List[Tuple[str, str]] = []
+            for row in conn.execute("SELECT scope, session_key, entry_json FROM gateway_routing").fetchall():
+                try:
+                    entry = json.loads(row["entry_json"] or "{}")
+                except Exception:
+                    continue
+                if isinstance(entry, dict) and entry.get("session_id") in target_set:
+                    doomed_routing.append((row["scope"], row["session_key"]))
+            if doomed_routing:
+                conn.executemany(
+                    "DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                    doomed_routing,
+                )
+        if existing_ids:
+            # Orphan any external parent_session_id references BEFORE deleting rows across chunks (FK safety).
+            for chunk in _id_chunks(existing_ids):
+                ph = _session_ids_placeholders(chunk)
+                conn.execute(
+                    f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})",
+                    chunk,
+                )
+            for chunk in _id_chunks(existing_ids):
+                ph = _session_ids_placeholders(chunk)
+                conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
+            self._delete_unreferenced_system_prompts(conn)
 
     def get_session_delete_targets(self, session_id: str) -> List[str]:
         """Rows :meth:`delete_session` would remove: the session, then its recursive delegate children
@@ -1555,15 +1833,45 @@ class SessionSessionsMixin:
         self, session_id: str, sessions_dir: Optional[Path] = None,
         expected_delete_ids: Optional[List[str]] = None,
         expected_display_messages: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        *,
+        strict_files: bool = False,
+        cascade_lineage: bool = False,
+        checkpoint_wal: bool = False,
+        hermes_home: Optional[Path] = None,
     ) -> bool:
-        """Delete a session and its messages; delegate children cascade, branch/compression children
-        are orphaned. Optional expected ids fence delegate drift; expected display snapshots fence
-        transcript drift. Both checks run inside the same write transaction as deletion."""
+        """Delete a session and its messages. By default delegate children cascade and
+        branch/compression children are orphaned; when ``cascade_lineage=True`` the full
+        compression/branch/delegate lineage is deleted together. Optional expected ids fence
+        delegate drift; expected display snapshots fence transcript drift. When
+        ``strict_files=True``, any ``OSError`` removing on-disk session files raises
+        :class:`SessionFileRemovalError` instead of being swallowed."""
         removed_ids: List[str] = []
         expected_ids = set(expected_delete_ids) if expected_delete_ids is not None else None
+
         def _do(conn):
             if conn.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone() is None:
                 return False
+            if cascade_lineage:
+                lineage_ids = _expand_session_lineage_conn(conn, [session_id])
+                existing = [
+                    row["id"]
+                    for chunk in _id_chunks(lineage_ids)
+                    for row in conn.execute(
+                        f"SELECT id FROM sessions WHERE id IN ({_session_ids_placeholders(chunk)})",
+                        chunk,
+                    ).fetchall()
+                ]
+                if expected_ids is not None and expected_ids != set(existing):
+                    return False
+                if expected_display_messages is not None and any(
+                    self._display_messages_from_conn(conn, covered_id) != expected
+                    for covered_id, expected in expected_display_messages.items()
+                ):
+                    return False
+                self._delete_session_rows_in_txn(conn, existing, lineage_ids)
+                removed_ids.extend(existing)
+                return True
+
             if expected_ids is not None and expected_ids != {
                 session_id, *_collect_delegate_child_ids(conn, [session_id])
             }:
@@ -1573,7 +1881,13 @@ class SessionSessionsMixin:
                 for covered_id, expected in expected_display_messages.items()
             ):
                 return False
-            removed_ids.extend(_delete_delegate_children(conn, [session_id]))
+            delegate_ids = _delete_delegate_children(conn, [session_id])
+            removed_ids.extend(delegate_ids)
+            all_removed = [*delegate_ids, session_id]
+            if _table_exists(conn, "compression_locks"):
+                for chunk in _id_chunks(all_removed):
+                    ph = _session_ids_placeholders(chunk)
+                    conn.execute(f"DELETE FROM compression_locks WHERE session_id IN ({ph})", chunk)
             conn.execute(  # orphan remaining children (branches) so FK is satisfied
                 "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?", (session_id,),
             )
@@ -1582,10 +1896,64 @@ class SessionSessionsMixin:
             self._delete_unreferenced_system_prompts(conn)
             removed_ids.append(session_id)
             return True
+
         deleted = self._execute_write(_do)
+        if deleted and checkpoint_wal:
+            self._checkpoint_wal_truncate()
+        failed_files: List[str] = []
         for sid in removed_ids:
-            self._remove_session_files(sessions_dir, sid)
+            _, failed = _remove_single_session_files(
+                sessions_dir, sid, strict_files=strict_files, hermes_home=hermes_home,
+            )
+            failed_files.extend(failed)
+        if strict_files and failed_files:
+            raise SessionFileRemovalError(failed_files)
         return bool(deleted)
+
+    def purge_sessions(
+        self,
+        session_ids: Sequence[str],
+        *,
+        sessions_dir: Optional[Path] = None,
+        strict_files: bool = True,
+        hermes_home: Optional[Path] = None,
+    ) -> List[str]:
+        """Purge all *session_ids* in one write transaction (``messages`` + FTS triggers,
+        ``compression_locks``, ``gateway_routing``, ``sessions``), run
+        ``PRAGMA wal_checkpoint(TRUNCATE)``, and remove on-disk session files and attachment
+        caches. Returns sorted IDs that had DB rows or files removed. When ``strict_files=True``,
+        raises :class:`SessionFileRemovalError` if any file removal fails."""
+        target_ids = sorted({sid.strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()})
+        if not target_ids:
+            return []
+
+        def _do(conn):
+            existing = [
+                row["id"]
+                for chunk in _id_chunks(target_ids)
+                for row in conn.execute(
+                    f"SELECT id FROM sessions WHERE id IN ({_session_ids_placeholders(chunk)})",
+                    chunk,
+                ).fetchall()
+            ]
+            self._delete_session_rows_in_txn(conn, existing, target_ids)
+            return existing
+
+        db_deleted_ids = self._execute_write(_do)
+        self._checkpoint_wal_truncate()
+
+        file_removed_ids: List[str] = []
+        failed_files: List[str] = []
+        for sid in target_ids:
+            removed_any, failed = _remove_single_session_files(
+                sessions_dir, sid, strict_files=strict_files, hermes_home=hermes_home,
+            )
+            if removed_any:
+                file_removed_ids.append(sid)
+            failed_files.extend(failed)
+        if strict_files and failed_files:
+            raise SessionFileRemovalError(failed_files)
+        return sorted(set(db_deleted_ids) | set(file_removed_ids))
 
     def delete_session_if_empty(self, session_id: str, sessions_dir: Optional[Path] = None) -> bool:
         """Delete *session_id* only if it has no messages, no title and no children; check and delete

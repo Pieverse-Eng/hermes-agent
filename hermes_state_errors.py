@@ -172,6 +172,15 @@ class SessionTurnLeaseLostError(RuntimeError):
     be persisting a newer turn, and landing this one would interleave a stale reply."""
 
 
+class SessionFileRemovalError(OSError):
+    """Raised when strict session file removal fails for one or more paths."""
+
+    def __init__(self, failed_files: list[str], message: str | None = None):
+        self.failed_files = list(failed_files)
+        detail = message or f"Failed to remove session files: {', '.join(self.failed_files)}"
+        super().__init__(detail)
+
+
 class StateDbReplacedError(RuntimeError):
     """The state.db path no longer names the file this SessionDB opened
     (out-of-band cp/mv/restore). In-place FTS repair and fail-open trigger
