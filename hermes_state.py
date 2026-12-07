@@ -38,8 +38,8 @@ from hermes_state_health import (
 from hermes_state_errors import (
     _DELETED_WAL_GENERATION_MSG, _DISK_IO_ERROR_MARKER, _STATE_DB_CORRUPT_MSG, _STATE_DB_GENERATION_KEY,
     _STATE_DB_REPLACED_MSG, DeletedWalGenerationError, SessionCompressionInProgressError, SessionFileRemovalError,
-    StateDbCorruptError, StateDbReplacedError, _is_no_more_rows, classify_persistence_error, is_malformed_db_error,
-    is_malformed_schema_error, is_sqlite_lock_error,
+    StateDbCorruptError, StateDbReplacedError, WalCheckpointBusyError, _is_no_more_rows, classify_persistence_error,
+    is_malformed_db_error, is_malformed_schema_error, is_sqlite_lock_error,
 )
 from hermes_state_guard import (
     _STATE_DB_GUARD_BYPASS_ENV, _in_test_context, _is_production_state_db, _real_platform_state_root,
@@ -1456,7 +1456,8 @@ class SessionDB(
 
     def _checkpoint_wal_truncate(self) -> None:
         """Run ``PRAGMA wal_checkpoint(TRUNCATE)`` after destructive deletes/purges so
-        removed transcript bytes do not linger in ``state.db-wal``."""
+        removed transcript bytes do not linger in ``state.db-wal``. Raises
+        :class:`WalCheckpointBusyError` if SQLite reports ``busy != 0``."""
         if self.read_only or self._quarantine_reason() is not None:
             return
         with self._lock:
@@ -1464,7 +1465,9 @@ class SessionDB(
                 return
             if self._wal_lock_guard:
                 _lockguard.hold(self.db_path, self._wal_lock_guard)
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is None or int(row[0]) != 0:
+                raise WalCheckpointBusyError("state.db", tuple(row) if row is not None else None)
 
     def __enter__(self) -> "SessionDB":
         """``with SessionDB(path) as db:`` closes on exit; owners must release deterministically.

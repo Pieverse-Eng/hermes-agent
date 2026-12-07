@@ -1775,6 +1775,126 @@ class SessionSessionsMixin:
         with self._read_ctx() as conn:
             return _expand_session_lineage_conn(conn, seed_ids)
 
+    @staticmethod
+    def _record_pending_purges_in_txn(
+        conn, session_ids: Sequence[str], *, root_session_id: Optional[str] = None
+    ) -> None:
+        """Persist *session_ids* into ``pending_session_purges`` inside the active write
+        transaction so retries converge even after ``sessions``/``messages`` rows are deleted."""
+        clean_ids = sorted({sid.strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()})
+        if not clean_ids or not _table_exists(conn, "pending_session_purges"):
+            return
+        root = (root_session_id or clean_ids[0]).strip() or clean_ids[0]
+        now = time.time()
+        conn.executemany(
+            "INSERT OR REPLACE INTO pending_session_purges (session_id, root_session_id, created_at) "
+            "VALUES (?, ?, ?)",
+            [(sid, root, now) for sid in clean_ids],
+        )
+
+    def get_pending_session_purges(
+        self,
+        *,
+        session_ids: Optional[Sequence[str]] = None,
+        root_session_id: Optional[str] = None,
+        exclude_session_ids: Optional[Sequence[str]] = None,
+    ) -> List[str]:
+        """Return sorted pending purge session IDs from ``pending_session_purges``.
+        - When *root_session_id* is given, returns every pending row matching that session or
+          sharing its ``root_session_id`` group.
+        - When *session_ids* is given, returns every pending row matching any of those IDs or
+          sharing their ``root_session_id`` groups.
+        - When neither is given, returns all pending purge session IDs minus *exclude_session_ids*."""
+        excluded = {
+            sid.strip() for sid in (exclude_session_ids or ()) if isinstance(sid, str) and sid.strip()
+        }
+        with self._read_ctx() as conn:
+            if not _table_exists(conn, "pending_session_purges"):
+                return []
+            if root_session_id is not None:
+                anchor = str(root_session_id).strip()
+                if not anchor:
+                    return []
+                seed_rows = conn.execute(
+                    "SELECT session_id, root_session_id FROM pending_session_purges "
+                    "WHERE session_id = ? OR root_session_id = ?",
+                    (anchor, anchor),
+                ).fetchall()
+                if not seed_rows:
+                    return []
+                roots = {anchor}
+                found: Set[str] = set()
+                for row in seed_rows:
+                    if row["session_id"]:
+                        found.add(row["session_id"])
+                    if row["root_session_id"]:
+                        roots.add(row["root_session_id"])
+                for chunk in _id_chunks(sorted(roots)):
+                    ph = _session_ids_placeholders(chunk)
+                    for row in conn.execute(
+                        f"SELECT session_id FROM pending_session_purges "
+                        f"WHERE root_session_id IN ({ph}) OR session_id IN ({ph})",
+                        chunk + chunk,
+                    ).fetchall():
+                        if row["session_id"]:
+                            found.add(row["session_id"])
+                return sorted(found - excluded)
+
+            if session_ids is not None:
+                seeds = sorted({sid.strip() for sid in session_ids if isinstance(sid, str) and sid.strip()})
+                if not seeds:
+                    return []
+                roots: Set[str] = set()
+                found: Set[str] = set()
+                for chunk in _id_chunks(seeds, max(1, _SQL_IN_CHUNK // 2)):
+                    ph = _session_ids_placeholders(chunk)
+                    for row in conn.execute(
+                        f"SELECT session_id, root_session_id FROM pending_session_purges "
+                        f"WHERE session_id IN ({ph}) OR root_session_id IN ({ph})",
+                        chunk + chunk,
+                    ).fetchall():
+                        if row["session_id"]:
+                            found.add(row["session_id"])
+                        if row["root_session_id"]:
+                            roots.add(row["root_session_id"])
+                if roots:
+                    for chunk in _id_chunks(sorted(roots), max(1, _SQL_IN_CHUNK // 2)):
+                        ph = _session_ids_placeholders(chunk)
+                        for row in conn.execute(
+                            f"SELECT session_id FROM pending_session_purges "
+                            f"WHERE root_session_id IN ({ph}) OR session_id IN ({ph})",
+                            chunk + chunk,
+                        ).fetchall():
+                            if row["session_id"]:
+                                found.add(row["session_id"])
+                return sorted(found - excluded)
+
+            rows = conn.execute("SELECT session_id FROM pending_session_purges").fetchall()
+            return sorted({row["session_id"] for row in rows if row["session_id"]} - excluded)
+
+    def clear_pending_session_purges(self, session_ids: Sequence[str]) -> int:
+        """Delete completed purge markers from ``pending_session_purges`` and truncate WAL."""
+        clean_ids = sorted({sid.strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()})
+        if not clean_ids:
+            return 0
+
+        def _do(conn):
+            if not _table_exists(conn, "pending_session_purges"):
+                return 0
+            deleted = 0
+            for chunk in _id_chunks(clean_ids):
+                ph = _session_ids_placeholders(chunk)
+                deleted += conn.execute(
+                    f"DELETE FROM pending_session_purges WHERE session_id IN ({ph})",
+                    chunk,
+                ).rowcount
+            return deleted
+
+        count = self._execute_write(_do)
+        if count > 0:
+            self._checkpoint_wal_truncate()
+        return count
+
     def _delete_session_rows_in_txn(
         self, conn, existing_ids: List[str], all_target_ids: Sequence[str],
     ) -> None:
@@ -1838,12 +1958,14 @@ class SessionSessionsMixin:
         cascade_lineage: bool = False,
         checkpoint_wal: bool = False,
         hermes_home: Optional[Path] = None,
+        clear_pending: bool = True,
     ) -> bool:
         """Delete a session and its messages. By default delegate children cascade and
         branch/compression children are orphaned; when ``cascade_lineage=True`` the full
         compression/branch/delegate lineage is deleted together. Optional expected ids fence
         delegate drift; expected display snapshots fence transcript drift. When
-        ``strict_files=True``, any ``OSError`` removing on-disk session files raises
+        ``strict_files=True``, target IDs are recorded in ``pending_session_purges`` inside
+        the delete transaction and any ``OSError`` removing on-disk session files raises
         :class:`SessionFileRemovalError` instead of being swallowed."""
         removed_ids: List[str] = []
         expected_ids = set(expected_delete_ids) if expected_delete_ids is not None else None
@@ -1868,6 +1990,8 @@ class SessionSessionsMixin:
                     for covered_id, expected in expected_display_messages.items()
                 ):
                     return False
+                if strict_files:
+                    self._record_pending_purges_in_txn(conn, existing, root_session_id=session_id)
                 self._delete_session_rows_in_txn(conn, existing, lineage_ids)
                 removed_ids.extend(existing)
                 return True
@@ -1881,9 +2005,12 @@ class SessionSessionsMixin:
                 for covered_id, expected in expected_display_messages.items()
             ):
                 return False
-            delegate_ids = _delete_delegate_children(conn, [session_id])
-            removed_ids.extend(delegate_ids)
+            delegate_ids = _collect_delegate_child_ids(conn, [session_id])
             all_removed = [*delegate_ids, session_id]
+            if strict_files:
+                self._record_pending_purges_in_txn(conn, all_removed, root_session_id=session_id)
+            _delete_delegate_children(conn, [session_id])
+            removed_ids.extend(delegate_ids)
             if _table_exists(conn, "compression_locks"):
                 for chunk in _id_chunks(all_removed):
                     ph = _session_ids_placeholders(chunk)
@@ -1898,16 +2025,18 @@ class SessionSessionsMixin:
             return True
 
         deleted = self._execute_write(_do)
-        if deleted and checkpoint_wal:
-            self._checkpoint_wal_truncate()
         failed_files: List[str] = []
         for sid in removed_ids:
             _, failed = _remove_single_session_files(
                 sessions_dir, sid, strict_files=strict_files, hermes_home=hermes_home,
             )
             failed_files.extend(failed)
+        if deleted and checkpoint_wal:
+            self._checkpoint_wal_truncate()
         if strict_files and failed_files:
             raise SessionFileRemovalError(failed_files)
+        if deleted and strict_files and clear_pending and removed_ids:
+            self.clear_pending_session_purges(removed_ids)
         return bool(deleted)
 
     def purge_sessions(
@@ -1917,12 +2046,17 @@ class SessionSessionsMixin:
         sessions_dir: Optional[Path] = None,
         strict_files: bool = True,
         hermes_home: Optional[Path] = None,
+        root_session_id: Optional[str] = None,
+        clear_pending: bool = True,
     ) -> List[str]:
-        """Purge all *session_ids* in one write transaction (``messages`` + FTS triggers,
-        ``compression_locks``, ``gateway_routing``, ``sessions``), run
-        ``PRAGMA wal_checkpoint(TRUNCATE)``, and remove on-disk session files and attachment
-        caches. Returns sorted IDs that had DB rows or files removed. When ``strict_files=True``,
-        raises :class:`SessionFileRemovalError` if any file removal fails."""
+        """Purge all *session_ids* in one write transaction (recording ``pending_session_purges``,
+        deleting ``messages`` + FTS triggers, ``compression_locks``, ``gateway_routing``,
+        ``sessions``), remove on-disk session files and attachment caches, and run
+        ``PRAGMA wal_checkpoint(TRUNCATE)``. Returns sorted IDs that had DB rows or files removed.
+        When ``strict_files=True``, raises :class:`SessionFileRemovalError` if any file removal
+        fails and :class:`WalCheckpointBusyError` if WAL truncation returns ``busy != 0``;
+        ``pending_session_purges`` is only cleared once cleanup succeeds (or deferred to the caller
+        when ``clear_pending=False``)."""
         target_ids = sorted({sid.strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()})
         if not target_ids:
             return []
@@ -1936,11 +2070,14 @@ class SessionSessionsMixin:
                     chunk,
                 ).fetchall()
             ]
+            if strict_files:
+                self._record_pending_purges_in_txn(
+                    conn, target_ids, root_session_id=root_session_id or target_ids[0],
+                )
             self._delete_session_rows_in_txn(conn, existing, target_ids)
             return existing
 
         db_deleted_ids = self._execute_write(_do)
-        self._checkpoint_wal_truncate()
 
         file_removed_ids: List[str] = []
         failed_files: List[str] = []
@@ -1951,8 +2088,21 @@ class SessionSessionsMixin:
             if removed_any:
                 file_removed_ids.append(sid)
             failed_files.extend(failed)
+
+        # Always run WAL TRUNCATE checkpoint before surfacing errors so deleted DB transcript
+        # bytes don't linger in state.db-wal even when file removal hits an OSError.
+        wal_err = None
+        try:
+            self._checkpoint_wal_truncate()
+        except Exception as exc:
+            wal_err = exc
+
         if strict_files and failed_files:
             raise SessionFileRemovalError(failed_files)
+        if wal_err is not None:
+            raise wal_err
+        if strict_files and clear_pending:
+            self.clear_pending_session_purges(target_ids)
         return sorted(set(db_deleted_ids) | set(file_removed_ids))
 
     def delete_session_if_empty(self, session_id: str, sessions_dir: Optional[Path] = None) -> bool:

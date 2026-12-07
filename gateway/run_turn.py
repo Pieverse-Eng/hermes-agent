@@ -2165,6 +2165,13 @@ class GatewayTurnMixin:
         if resolved is None:
             return
         source, session_entry, session_key = resolved
+        from gateway.platforms.api_server import is_session_purging
+        if is_session_purging(getattr(session_entry, "session_id", None), session_key):
+            logger.info(
+                "Skipping gateway message dispatch for fenced purging session %s (key=%s)",
+                getattr(session_entry, "session_id", None), session_key,
+            )
+            return
         prepared, _session_env_tokens = await self._hmwa_prepare_turn(
             event, source, session_entry, session_key, _quick_key, run_generation,
         )
@@ -2190,6 +2197,12 @@ class GatewayTurnMixin:
             if not heartbeat_owner_is_current(self, event, session_key):
                 return
             _run_start_session_id = session_entry.session_id
+            if is_session_purging(_run_start_session_id, session_key):
+                logger.info(
+                    "Skipping gateway turn execution for fenced purging session %s (key=%s)",
+                    _run_start_session_id, session_key,
+                )
+                return
             _turn_started_monotonic = time.monotonic()
             # Admission/typing is not execution. All routing, authorization and
             # turn preparation gates have passed when the agent runner is entered.

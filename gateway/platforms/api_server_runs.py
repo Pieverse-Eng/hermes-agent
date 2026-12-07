@@ -909,6 +909,9 @@ async def _admit_run(self, request, pins, *, _api_server):
     # session that continues a room session (a fork, a compression child) is refused here, before
     # any history or Agent. A Run without a room policy never writes into a room session.
     if not public_room and session_id:
+        purging_err = self._session_purging_response(session_id)
+        if purging_err is not None:
+            return purging_err
         room_refusal = await self._room_session_refusal(session_id)
         if room_refusal is not None:
             return room_refusal
@@ -943,6 +946,10 @@ async def _admit_run(self, request, pins, *, _api_server):
             return _json_error(
                 _openai_error, "Session history unavailable", code="session_db_unavailable", status=503)
     session_id = selected_session_id or run_id
+    purging_err = self._session_purging_response(session_id, selected_session_id)
+    if purging_err is not None:
+        self._run_owners.pop(run_id, None)
+        return purging_err
     # History loads for the session the request actually selected — including one resolved from
     # a declared X-Hermes-Session-Key, whose persisted delivery rows must reach the next
     # same-key run's context (#98619).  previous_response_id continuations keep their

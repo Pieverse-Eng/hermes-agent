@@ -628,3 +628,426 @@ async def test_purge_by_tools_unwritable_dir_returns_http_500(isolated_env):
             assert str(files["jsonl"]) in body["failed_files"]
     finally:
         os.chmod(env.sessions_dir, 0o755)
+
+
+@pytest.mark.asyncio
+async def test_purge_fails_closed_409_on_drain_timeout_and_fences_concurrent_writes(isolated_env):
+    """If an active API run or GatewayRunner writer does not finish before drain timeout,
+    purge MUST fail closed with HTTP 409 active_runs_still_draining without deleting DB rows,
+    and concurrent writes on fenced sessions MUST be rejected with HTTP 409 session_purging."""
+    from gateway.platforms.api_server import is_session_purging
+
+    env = isolated_env
+    db = env.db
+    adapter = env.adapter
+    adapter._purge_drain_timeout = 0.25
+
+    db.create_session("sess-stuck", "api_server")
+    db.append_message("sess-stuck", role="tool", content="gmail secret", tool_name="google_gmail_read")
+    env.response_store.put(
+        "resp_stuck",
+        {"response": {"id": "resp_stuck"}, "conversation_history": [], "session_id": "sess-stuck"},
+    )
+
+    # Stubborn GatewayRunner agent that refuses to exit during the drain window
+    class StubbornAgent:
+        def __init__(self, sid: str):
+            self.session_id = sid
+            self.interrupt_calls = 0
+
+        def interrupt(self, message=None):
+            self.interrupt_calls += 1
+
+    gw_agent = StubbornAgent("sess-stuck")
+    adapter.gateway_runner = SimpleNamespace(
+        _running_agents={"gw-key-stuck": gw_agent},
+        _deferred_agent_workers={},
+        session_store=SimpleNamespace(_entries={}, _inflight_sessions={}),
+    )
+
+    app = _build_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        # Start purge in background; while it's draining, hit write endpoints on sess-stuck
+        purge_task = asyncio.create_task(
+            cli.post(
+                "/api/sessions/purge-by-tools",
+                headers=env.headers,
+                json={"tool_names": ["google_gmail_read"]},
+            )
+        )
+        # Wait until the session is fenced
+        for _ in range(40):
+            if "sess-stuck" in adapter._purging_sessions:
+                break
+            await asyncio.sleep(0.01)
+        assert "sess-stuck" in adapter._purging_sessions
+        assert is_session_purging("sess-stuck") is True
+
+        # Concurrent writes on /v1/runs, /v1/responses, /v1/chat/completions, /api/sessions/{id}/chat -> 409 session_purging
+        r_runs = await cli.post(
+            "/v1/runs",
+            headers=env.headers,
+            json={"input": "write during purge", "session_id": "sess-stuck"},
+        )
+        assert r_runs.status == 409
+        assert await r_runs.json() == {"ok": False, "error": "session_purging"}
+
+        r_resp = await cli.post(
+            "/v1/responses",
+            headers=env.headers,
+            json={"input": "write during purge", "previous_response_id": "resp_stuck"},
+        )
+        assert r_resp.status == 409
+        assert await r_resp.json() == {"ok": False, "error": "session_purging"}
+
+        r_chat = await cli.post(
+            "/v1/chat/completions",
+            headers={**env.headers, "X-Hermes-Session-Id": "sess-stuck"},
+            json={"model": "hermes-agent", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_chat.status == 409
+        assert await r_chat.json() == {"ok": False, "error": "session_purging"}
+
+        r_sess_chat = await cli.post(
+            "/api/sessions/sess-stuck/chat",
+            headers=env.headers,
+            json={"message": "hi"},
+        )
+        assert r_sess_chat.status == 409
+        assert await r_sess_chat.json() == {"ok": False, "error": "session_purging"}
+
+        purge_resp = await purge_task
+        assert purge_resp.status == 409
+        purge_body = await purge_resp.json()
+        assert purge_body == {
+            "ok": False,
+            "error": "active_runs_still_draining",
+            "active_session_ids": ["sess-stuck"],
+        }
+
+        # Fence MUST be released in finally, DB rows MUST NOT be deleted
+        assert "sess-stuck" not in adapter._purging_sessions
+        assert is_session_purging("sess-stuck") is False
+        assert gw_agent.interrupt_calls >= 1
+        assert db.get_session("sess-stuck") is not None
+        assert len(db.get_messages("sess-stuck")) == 1
+
+        # Same fail-closed 409 behavior for DELETE /api/sessions/{id}
+        del_resp = await cli.delete("/api/sessions/sess-stuck", headers=env.headers)
+        assert del_resp.status == 409
+        assert await del_resp.json() == {
+            "ok": False,
+            "error": "active_runs_still_draining",
+            "active_session_ids": ["sess-stuck"],
+        }
+        assert db.get_session("sess-stuck") is not None
+
+        # Once the gateway writer exits, retry succeeds
+        adapter.gateway_runner._running_agents.clear()
+        ok_resp = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"]},
+        )
+        assert ok_resp.status == 200
+        assert (await ok_resp.json())["purged_session_ids"] == ["sess-stuck"]
+        assert db.get_session("sess-stuck") is None
+
+
+@pytest.mark.asyncio
+async def test_pending_session_purges_retry_convergence_for_delete_and_purge(isolated_env, monkeypatch):
+    """File deletion OSError on first call retains full lineage in pending_session_purges;
+    retrying DELETE /api/sessions/{id} (no 404!) and POST /api/sessions/purge-by-tools
+    finishes cleaning every child's files, response_store, and WAL, then clears pending_session_purges."""
+    env = isolated_env
+    db = env.db
+    app = _build_app(env.adapter)
+
+    # --- Case A: DELETE /api/sessions/{id} retry after mid-lineage file error ---
+    db.create_session("ret-del-root", "api_server")
+    db.append_message("ret-del-root", role="user", content="root msg")
+    db.end_session("ret-del-root", "compression")
+    db.create_session("ret-del-comp", "api_server", parent_session_id="ret-del-root")
+    db.end_session("ret-del-comp", "branched")
+    db.create_session(
+        "ret-del-fork",
+        "api_server",
+        parent_session_id="ret-del-comp",
+        model_config={"_branched_from": "ret-del-comp"},
+    )
+    del_lineage = ["ret-del-comp", "ret-del-fork", "ret-del-root"]
+    del_files = {sid: _seed_session_files(env.home, sid) for sid in del_lineage}
+    env.response_store.put(
+        "resp_del_fork",
+        {"response": {"id": "resp_del_fork"}, "conversation_history": [], "session_id": "ret-del-fork"},
+    )
+
+    real_unlink = Path.unlink
+
+    def fail_comp_unlink(self, *args, **kwargs):
+        if self.name == "ret-del-comp.jsonl":
+            raise PermissionError("simulated failure on child transcript")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_comp_unlink)
+    async with TestClient(TestServer(app)) as cli:
+        first = await cli.delete("/api/sessions/ret-del-root", headers=env.headers)
+        assert first.status == 500
+        body = await first.json()
+        assert body["ok"] is False
+        assert str(del_files["ret-del-comp"]["jsonl"]) in body["failed_files"]
+
+        # SQLite rows are gone, but pending_session_purges retains full lineage!
+        for sid in del_lineage:
+            assert db.get_session(sid) is None
+        assert db.get_pending_session_purges(root_session_id="ret-del-root") == del_lineage
+
+        # Retry DELETE /api/sessions/ret-del-root after fixing unlink -> HTTP 200 (NOT 404!)
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        second = await cli.delete("/api/sessions/ret-del-root", headers=env.headers)
+        assert second.status == 200, await second.text()
+        assert await second.json() == {
+            "object": "hermes.session.deleted",
+            "id": "ret-del-root",
+            "deleted": True,
+        }
+        assert not del_files["ret-del-comp"]["jsonl"].exists()
+        assert env.response_store.get("resp_del_fork") is None
+        assert db.get_pending_session_purges(root_session_id="ret-del-root") == []
+
+        # Third DELETE now returns 404 (absent from both sessions and pending_session_purges)
+        third = await cli.delete("/api/sessions/ret-del-root", headers=env.headers)
+        assert third.status == 404
+
+    # --- Case B: POST /api/sessions/purge-by-tools retry with tool_names only ---
+    db.create_session("ret-p-root", "api_server")
+    db.append_message("ret-p-root", role="tool", content="gmail", tool_name="google_gmail_read")
+    db.end_session("ret-p-root", "compression")
+    db.create_session("ret-p-comp", "api_server", parent_session_id="ret-p-root")
+    db.end_session("ret-p-comp", "branched")
+    db.create_session(
+        "ret-p-fork",
+        "api_server",
+        parent_session_id="ret-p-comp",
+        model_config={"_branched_from": "ret-p-comp"},
+    )
+    p_lineage = ["ret-p-comp", "ret-p-fork", "ret-p-root"]
+    p_files = {sid: _seed_session_files(env.home, sid) for sid in p_lineage}
+
+    def fail_fork_unlink(self, *args, **kwargs):
+        if self.name == "ret-p-fork.jsonl":
+            raise OSError("simulated failure on fork transcript")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_fork_unlink)
+    async with TestClient(TestServer(app)) as cli:
+        first_p = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"]},
+        )
+        assert first_p.status == 500
+        assert db.get_pending_session_purges() == p_lineage
+        # find_sessions_by_tools is now empty since messages were deleted
+        assert db.find_sessions_by_tools(["google_gmail_read"]) == []
+
+        # Retry with the exact same tool_names payload converges via pending_session_purges!
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        second_p = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"]},
+        )
+        assert second_p.status == 200, await second_p.text()
+        p_body = await second_p.json()
+        assert p_body == {
+            "ok": True,
+            "purged_session_ids": p_lineage,
+            "purged_session_count": 3,
+        }
+        assert not p_files["ret-p-fork"]["jsonl"].exists()
+        assert db.get_pending_session_purges() == []
+
+
+@pytest.mark.asyncio
+async def test_wal_checkpoint_busy_returns_http_500_and_retains_pending_purges(isolated_env, monkeypatch):
+    """PRAGMA wal_checkpoint(TRUNCATE) returning busy=1 on state.db OR response_store.db must
+    return HTTP 500 wal_checkpoint_busy and retain pending_session_purges until retry succeeds."""
+    from hermes_state_errors import WalCheckpointBusyError
+
+    env = isolated_env
+    db = env.db
+    app = _build_app(env.adapter)
+
+    # 1. state.db WAL checkpoint busy=1
+    db.create_session("wal-busy-state", "api_server")
+    db.append_message("wal-busy-state", role="tool", content="gmail", tool_name="google_gmail_read")
+
+    orig_state_ckpt = db._checkpoint_wal_truncate
+
+    def busy_state_ckpt():
+        raise WalCheckpointBusyError("state.db", (1, 10, 5))
+
+    monkeypatch.setattr(db, "_checkpoint_wal_truncate", busy_state_ckpt)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"]},
+        )
+        assert resp.status == 500
+        body = await resp.json()
+        assert body["ok"] is False
+        assert body["error"] == "wal_checkpoint_busy"
+        assert "wal-busy-state" in db.get_pending_session_purges()
+
+        # Retry after WAL unblocks
+        monkeypatch.setattr(db, "_checkpoint_wal_truncate", orig_state_ckpt)
+        retry = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"]},
+        )
+        assert retry.status == 200
+        assert (await retry.json())["purged_session_ids"] == ["wal-busy-state"]
+        assert db.get_pending_session_purges() == []
+
+    # 2. response_store.db WAL checkpoint busy=1 (via real conn wrapper returning (1, 5, 2))
+    db.create_session("wal-busy-resp", "api_server")
+    db.append_message("wal-busy-resp", role="tool", content="gmail", tool_name="google_gmail_read")
+    env.response_store.put(
+        "resp_wal_busy",
+        {"response": {"id": "resp_wal_busy"}, "conversation_history": [], "session_id": "wal-busy-resp"},
+    )
+
+    real_conn = env.response_store._conn
+
+    class BusyWalConnProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            if "wal_checkpoint(truncate)" in sql.lower():
+                return SimpleNamespace(fetchone=lambda: (1, 5, 2))
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            return self._inner.commit()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    env.response_store._conn = BusyWalConnProxy(real_conn)
+    try:
+        async with TestClient(TestServer(app)) as cli:
+            resp2 = await cli.post(
+                "/api/sessions/purge-by-tools",
+                headers=env.headers,
+                json={"tool_names": ["google_gmail_read"]},
+            )
+            assert resp2.status == 500
+            body2 = await resp2.json()
+            assert body2["ok"] is False
+            assert body2["error"] == "wal_checkpoint_busy"
+            assert "wal-busy-resp" in db.get_pending_session_purges()
+    finally:
+        env.response_store._conn = real_conn
+
+    # Retry succeeds and clears pending_session_purges
+    async with TestClient(TestServer(app)) as cli:
+        retry2 = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"]},
+        )
+        assert retry2.status == 200
+        assert (await retry2.json())["purged_session_ids"] == ["wal-busy-resp"]
+        assert db.get_pending_session_purges() == []
+
+
+@pytest.mark.asyncio
+async def test_exact_session_ids_without_tool_names_exclude_and_unattributed_audit(isolated_env):
+    """Per-Google-account isolation:
+    - Exact session_ids with tool_names=[] purges ONLY Account A's lineage, leaving Account B intact.
+    - exclude_session_ids prevents tool_names discovery from touching Account B.
+    - audit_unattributed_tool_names + known_session_ids reports unattributed sessions while
+      ignoring known_session_ids (Account B)."""
+    env = isolated_env
+    db = env.db
+
+    # Account A lineage (called google_gmail_read)
+    db.create_session("sess-acct-a", "api_server")
+    db.append_message("sess-acct-a", role="tool", content="acct A mail", tool_name="google_gmail_read")
+    db.end_session("sess-acct-a", "compression")
+    db.create_session("sess-acct-a-comp", "api_server", parent_session_id="sess-acct-a")
+    a_files = _seed_session_files(env.home, "sess-acct-a")
+    a_comp_files = _seed_session_files(env.home, "sess-acct-a-comp")
+
+    # Account B session (also called google_gmail_read — MUST survive!)
+    db.create_session("sess-acct-b", "api_server")
+    db.append_message("sess-acct-b", role="tool", content="acct B mail", tool_name="google_gmail_read")
+    b_files = _seed_session_files(env.home, "sess-acct-b")
+
+    # Pre-migration unattributed session that also called google_gmail_read
+    db.create_session("sess-unattributed", "api_server")
+    db.append_message("sess-unattributed", role="tool", content="legacy mail", tool_name="google_gmail_read")
+
+    # Plain non-Google session
+    db.create_session("sess-plain", "api_server")
+    db.append_message("sess-plain", role="user", content="hello")
+
+    app = _build_app(env.adapter)
+    async with TestClient(TestServer(app)) as cli:
+        # 1. Revoke Account A only (tool_names: []) + audit unattributed Gmail sessions
+        resp = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={
+                "tool_names": [],
+                "session_ids": ["sess-acct-a"],
+                "audit_unattributed_tool_names": ["google_gmail_read"],
+                "known_session_ids": ["sess-acct-b"],
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+
+        assert body == {
+            "ok": True,
+            "purged_session_ids": ["sess-acct-a", "sess-acct-a-comp"],
+            "purged_session_count": 2,
+            "unattributed_session_ids": ["sess-unattributed"],
+        }
+        assert db.get_session("sess-acct-a") is None
+        assert db.get_session("sess-acct-a-comp") is None
+        assert not a_files["jsonl"].exists()
+        assert not a_comp_files["jsonl"].exists()
+        # Account B and its files are 100% intact
+        assert db.get_session("sess-acct-b") is not None
+        assert b_files["jsonl"].exists()
+        assert db.get_session("sess-unattributed") is not None
+
+        # 2. Legacy tool_names sweep with exclude_session_ids protects Account B
+        resp2 = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={
+                "tool_names": ["google_gmail_read"],
+                "exclude_session_ids": ["sess-acct-b"],
+                "audit_unattributed_tool_names": ["google_gmail_read"],
+                "known_session_ids": ["sess-acct-b"],
+            },
+        )
+        assert resp2.status == 200, await resp2.text()
+        body2 = await resp2.json()
+
+        assert body2 == {
+            "ok": True,
+            "purged_session_ids": ["sess-unattributed"],
+            "purged_session_count": 1,
+            "unattributed_session_ids": [],
+        }
+        assert db.get_session("sess-unattributed") is None
+        assert db.get_session("sess-acct-b") is not None
+        assert b_files["jsonl"].exists()
+        assert db.get_session("sess-plain") is not None

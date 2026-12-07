@@ -50,6 +50,19 @@ _api_request_browser_control_principal: ContextVar[str] = ContextVar(
 _api_request_browser_control_transport_family: ContextVar[str] = ContextVar(
     "api_server_browser_control_transport_family", default="")
 
+# Process-wide ref-counted session purge fence shared between APIServerAdapter and GatewayRunner.
+_PURGING_SESSIONS_LOCK = threading.Lock()
+_PURGING_SESSION_COUNTS: Dict[str, int] = {}
+
+
+def is_session_purging(*session_ids: Optional[str]) -> bool:
+    """True if any non-empty session ID in *session_ids* is currently fenced for purge."""
+    clean = [sid.strip() for sid in session_ids if isinstance(sid, str) and sid.strip()]
+    if not clean:
+        return False
+    with _PURGING_SESSIONS_LOCK:
+        return any(_PURGING_SESSION_COUNTS.get(sid, 0) > 0 for sid in clean)
+
 class _ArtifactScopeFacade:
     """Minimal scope for ``artifact_scope_key``: server-derived principal + session + transport family."""
     __slots__ = ("principal_id", "session_id", "transport_family")
@@ -880,7 +893,12 @@ class ResponseStore:
                     self._conn.execute(f"DELETE FROM responses WHERE response_id IN ({ph})", chunk)
             if doomed_conv_names or doomed_response_ids:
                 self._conn.commit()
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is None or int(row[0]) != 0:
+                from hermes_state_errors import WalCheckpointBusyError
+                raise WalCheckpointBusyError(
+                    "response_store.db", tuple(row) if row is not None else None
+                )
             return matched_session_ids
 
     def get_conversation(self, name: str) -> Optional[str]:
@@ -1326,6 +1344,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self.gateway_runner: Optional[Any] = None  # set by gateway/run.py
         # Admitted requests not yet in agent bookkeeping, so shutdown drain counts them.
         self._pending_agent_requests: int = 0
+        # Session purge fence: blocks new writes/runs while active runs drain and storage purges.
+        self._purging_sessions: set[str] = set()
+        self._purging_session_counts: Dict[str, int] = {}
+        self._purging_sessions_lock = threading.Lock()
+        self._purge_drain_timeout: float = 5.0
         # Shared broker; this adapter maps HTTP registration + controller WS onto it.
         self._browser_control_broker = get_browser_control_broker()
         # One-shot artifact transport: lazy per-profile stores + limiter (tests inject).
@@ -4185,6 +4208,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     async def _handle_patch_session(self, request: "web.Request") -> "web.Response":
         """PATCH /api/sessions/{session_id} — update client-safe session metadata."""
         session_id = request.match_info["session_id"]
+        purging_err = self._session_purging_response(session_id)
+        if purging_err is not None:
+            return purging_err
         session, err = await self._get_existing_session_or_404(session_id)
         if err:
             return err
@@ -4303,44 +4329,196 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 return store
         return None
 
-    async def _abort_active_runs_for_sessions(
-        self, session_ids: set[str], *, timeout: float = 5.0
-    ) -> int:
-        """Interrupt and cancel any active ``/v1/runs`` tasks or in-flight agent turns matching
-        *session_ids*, waiting briefly for them to unwind before deleting ``state.db`` rows."""
-        if not session_ids:
-            return 0
+    def _fence_purging_sessions(self, session_ids: List[str] | set[str]) -> set[str]:
+        """Add *session_ids* to the server-level and process-wide purge fence."""
+        clean = {sid.strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()}
+        if not clean:
+            return set()
+        with self._purging_sessions_lock:
+            for sid in clean:
+                self._purging_session_counts[sid] = self._purging_session_counts.get(sid, 0) + 1
+                self._purging_sessions.add(sid)
+        with _PURGING_SESSIONS_LOCK:
+            for sid in clean:
+                _PURGING_SESSION_COUNTS[sid] = _PURGING_SESSION_COUNTS.get(sid, 0) + 1
+        return clean
+
+    def _unfence_purging_sessions(self, session_ids: List[str] | set[str]) -> None:
+        """Release *session_ids* from the server-level and process-wide purge fence."""
+        clean = {sid.strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()}
+        if not clean:
+            return
+        with self._purging_sessions_lock:
+            for sid in clean:
+                remaining = self._purging_session_counts.get(sid, 0) - 1
+                if remaining <= 0:
+                    self._purging_session_counts.pop(sid, None)
+                    self._purging_sessions.discard(sid)
+                else:
+                    self._purging_session_counts[sid] = remaining
+        with _PURGING_SESSIONS_LOCK:
+            for sid in clean:
+                remaining = _PURGING_SESSION_COUNTS.get(sid, 0) - 1
+                if remaining <= 0:
+                    _PURGING_SESSION_COUNTS.pop(sid, None)
+                else:
+                    _PURGING_SESSION_COUNTS[sid] = remaining
+
+    def _is_session_purging(self, *session_ids: Optional[str]) -> bool:
+        """True if any of *session_ids* is fenced in this adapter or process-wide."""
+        clean = [sid.strip() for sid in session_ids if isinstance(sid, str) and sid.strip()]
+        if not clean:
+            return False
+        with self._purging_sessions_lock:
+            if any(sid in self._purging_sessions for sid in clean):
+                return True
+        return is_session_purging(*clean)
+
+    def _session_purging_response(self, *session_ids: Optional[str]) -> Optional["web.Response"]:
+        """Return HTTP 409 ``session_purging`` when any candidate session ID is fenced."""
+        if self._is_session_purging(*session_ids):
+            return web.json_response({"ok": False, "error": "session_purging"}, status=409)
+        return None
+
+    def _collect_active_writers_for_sessions(self, session_ids: set[str]) -> Dict[str, Any]:
+        """Snapshot every active API run, in-flight agent, and GatewayRunner writer touching
+        any ID in *session_ids*."""
         from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
 
-        matched_run_ids: set[str] = set()
+        run_sessions: Dict[str, str] = {}
+        active_tasks: Dict[str, asyncio.Task] = {}
+        active_run_agents: Dict[str, Any] = {}
+
         for run_id, status in list(self._run_statuses.items()):
             if not isinstance(status, dict):
                 continue
             run_sid = status.get("session_id")
-            if run_sid not in session_ids and run_id not in session_ids:
+            matched_sid = (
+                run_sid if isinstance(run_sid, str) and run_sid in session_ids
+                else (run_id if run_id in session_ids else None)
+            )
+            if not matched_sid:
                 continue
             task = self._active_run_tasks.get(run_id)
-            if (
-                status.get("status") not in TERMINAL_STATUSES
-                or (task is not None and not task.done())
-                or run_id in self._active_run_agents
-            ):
-                matched_run_ids.add(run_id)
+            agent = self._active_run_agents.get(run_id)
+            if (task is not None and not task.done()) or agent is not None:
+                run_sessions[run_id] = matched_sid
+                if task is not None and not task.done():
+                    active_tasks[run_id] = task
+                if agent is not None:
+                    active_run_agents[run_id] = agent
+            elif status.get("status") not in TERMINAL_STATUSES:
+                # Nonterminal status without live task/agent only counts if not already retired.
+                if run_id in self._active_run_tasks:
+                    run_sessions[run_id] = matched_sid
 
         for run_id, agent in list(self._active_run_agents.items()):
-            if getattr(agent, "session_id", None) in session_ids or run_id in session_ids:
-                matched_run_ids.add(run_id)
+            agent_sid = getattr(agent, "session_id", None)
+            matched_sid = (
+                agent_sid if isinstance(agent_sid, str) and agent_sid in session_ids
+                else (run_id if run_id in session_ids else None)
+            )
+            if matched_sid:
+                run_sessions[run_id] = matched_sid
+                active_run_agents[run_id] = agent
+                task = self._active_run_tasks.get(run_id)
+                if task is not None and not task.done():
+                    active_tasks[run_id] = task
 
         for run_id, task in list(self._active_run_tasks.items()):
             if not task.done() and run_id in session_ids:
-                matched_run_ids.add(run_id)
+                run_sessions.setdefault(run_id, run_id)
+                active_tasks[run_id] = task
 
-        interrupted_agents: Dict[int, Any] = {}
-        tasks_to_wait: list[asyncio.Task] = []
-        aborted = 0
+        shutdown_agents: Dict[int, tuple[str, Any]] = {}
+        run_agent_ids = {id(a) for a in active_run_agents.values() if a is not None}
+        for agent_id, agent in list(self._shutdown_interruptible_agents.items()):
+            if agent is None or agent_id in run_agent_ids:
+                continue
+            agent_sid = getattr(agent, "session_id", None)
+            if isinstance(agent_sid, str) and agent_sid in session_ids:
+                shutdown_agents[agent_id] = (agent_sid, agent)
 
-        for run_id in matched_run_ids:
-            aborted += 1
+        gateway_agents: list[tuple[str, Any]] = []
+        gateway_deferred: list[tuple[str, asyncio.Future, Any]] = []
+        gateway_inflight_sids: set[str] = set()
+        runner = getattr(self, "gateway_runner", None)
+        if runner is not None:
+            store = getattr(runner, "session_store", None)
+            entries = getattr(store, "_entries", None) if store is not None else None
+
+            def _resolve_gw_sid(key: str, obj: Any = None) -> Optional[str]:
+                obj_sid = getattr(obj, "session_id", None)
+                if isinstance(obj_sid, str) and obj_sid in session_ids:
+                    return obj_sid
+                if key in session_ids:
+                    return key
+                if isinstance(entries, dict):
+                    entry = entries.get(key)
+                    entry_sid = getattr(entry, "session_id", None)
+                    if isinstance(entry_sid, str) and entry_sid in session_ids:
+                        return entry_sid
+                return None
+
+            running_agents = getattr(runner, "_running_agents", None)
+            if isinstance(running_agents, dict):
+                for key, agent in list(running_agents.items()):
+                    sid = _resolve_gw_sid(str(key), agent)
+                    if sid:
+                        gateway_agents.append((sid, agent))
+
+            deferred_workers = getattr(runner, "_deferred_agent_workers", None)
+            if isinstance(deferred_workers, dict):
+                for fut, agent in list(deferred_workers.items()):
+                    if fut is None or fut.done():
+                        continue
+                    agent_sid = getattr(agent, "session_id", None)
+                    if isinstance(agent_sid, str) and agent_sid in session_ids:
+                        gateway_deferred.append((agent_sid, fut, agent))
+
+            inflight = getattr(store, "_inflight_sessions", None) if store is not None else None
+            if isinstance(inflight, dict):
+                for key, flight in list(inflight.items()):
+                    sid = _resolve_gw_sid(str(key), flight)
+                    if sid:
+                        gateway_inflight_sids.add(sid)
+
+        active_sids: set[str] = set()
+        active_sids.update(run_sessions.values())
+        active_sids.update(sid for sid, _ in shutdown_agents.values())
+        active_sids.update(sid for sid, _ in gateway_agents)
+        active_sids.update(sid for sid, _, _ in gateway_deferred)
+        active_sids.update(gateway_inflight_sids)
+
+        return {
+            "run_sessions": run_sessions,
+            "active_tasks": active_tasks,
+            "active_run_agents": active_run_agents,
+            "shutdown_agents": shutdown_agents,
+            "gateway_agents": gateway_agents,
+            "gateway_deferred": gateway_deferred,
+            "active_session_ids": active_sids,
+        }
+
+    async def _abort_active_runs_for_sessions(
+        self, session_ids: set[str], *, timeout: Optional[float] = None
+    ) -> list[str]:
+        """Interrupt and cancel any active ``/v1/runs`` tasks, in-flight API agents, or
+        ``GatewayRunner`` writers matching *session_ids*, waiting up to *timeout* seconds for
+        them to exit/settle. Returns sorted session IDs that are STILL active on timeout."""
+        if not session_ids:
+            return []
+        wait_timeout = (
+            float(getattr(self, "_purge_drain_timeout", 5.0)) if timeout is None else float(timeout)
+        )
+        snapshot = self._collect_active_writers_for_sessions(session_ids)
+        if not snapshot["active_session_ids"]:
+            return []
+
+        interrupted_agent_ids: set[int] = set()
+        waitables: list[asyncio.Future] = []
+
+        for run_id in list(snapshot["run_sessions"]):
             gate = self._run_live_handoffs.get(run_id)
             if gate is not None:
                 with suppress(Exception):
@@ -4359,126 +4537,210 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 with suppress(Exception):
                     from tools.approval import resolve_gateway_approval
                     resolve_gateway_approval(approval_key, "deny", resolve_all=True)
-            agent = self._active_run_agents.get(run_id)
-            if agent is not None:
-                interrupted_agents[id(agent)] = agent
+            agent = snapshot["active_run_agents"].get(run_id)
+            if agent is not None and id(agent) not in interrupted_agent_ids:
+                interrupted_agent_ids.add(id(agent))
                 with suppress(Exception):
                     request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
                 with suppress(Exception):
                     _reap_disconnected_agent_processes(agent, source="api_server_session_purge")
-            task = self._active_run_tasks.get(run_id)
+            task = snapshot["active_tasks"].get(run_id)
             if task is not None and not task.done():
                 task.cancel()
-                tasks_to_wait.append(task)
+                waitables.append(task)
 
-        # Also interrupt any in-flight non-/v1/runs agent turns (e.g. /api/sessions/{id}/chat).
-        extra_agents: Dict[int, Any] = {}
-        for agent_id, agent in list(self._shutdown_interruptible_agents.items()):
-            if agent_id in interrupted_agents or agent is None:
+        for _, (_, agent) in snapshot["shutdown_agents"].items():
+            if agent is None or id(agent) in interrupted_agent_ids:
                 continue
-            if getattr(agent, "session_id", None) in session_ids:
-                extra_agents[agent_id] = agent
-                aborted += 1
+            interrupted_agent_ids.add(id(agent))
+            with suppress(Exception):
+                request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
+            with suppress(Exception):
+                _reap_disconnected_agent_processes(agent, source="api_server_session_purge")
+
+        for _, agent in snapshot["gateway_agents"]:
+            if agent is None or id(agent) in interrupted_agent_ids:
+                continue
+            interrupted_agent_ids.add(id(agent))
+            with suppress(Exception):
+                request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
+
+        for _, fut, agent in snapshot["gateway_deferred"]:
+            if agent is not None and id(agent) not in interrupted_agent_ids:
+                interrupted_agent_ids.add(id(agent))
                 with suppress(Exception):
                     request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
+            if fut is not None and not fut.done():
+                waitables.append(fut)
+
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        while True:
+            pending_waitables = [w for w in waitables if not w.done()]
+            remaining = deadline - time.monotonic()
+            if pending_waitables and remaining > 0:
                 with suppress(Exception):
-                    _reap_disconnected_agent_processes(agent, source="api_server_session_purge")
+                    done, _ = await asyncio.wait(pending_waitables, timeout=min(0.05, remaining))
+                    for item in done:
+                        with suppress(BaseException):
+                            item.exception()
+            current = self._collect_active_writers_for_sessions(session_ids)
+            if not current["active_session_ids"]:
+                return []
+            if time.monotonic() >= deadline:
+                return sorted(current["active_session_ids"])
+            await asyncio.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
 
-        # Best-effort interrupt of any live GatewayRunner agents on those sessions.
-        runner = getattr(self, "gateway_runner", None)
-        running_agents = getattr(runner, "_running_agents", None) if runner is not None else None
-        if isinstance(running_agents, dict):
-            for agent in list(running_agents.values()):
-                if agent is None or id(agent) in interrupted_agents or id(agent) in extra_agents:
-                    continue
-                if getattr(agent, "session_id", None) in session_ids:
-                    with suppress(Exception):
-                        request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
+    def _run_storage_purge_sync(
+        self,
+        db,
+        all_ids: list[str],
+        *,
+        sessions_dir: Path,
+        home: Path,
+        response_store: Optional["ResponseStore"],
+        root_session_id: Optional[str] = None,
+        pending_ids: Optional[set[str]] = None,
+    ) -> tuple[list[str], list[str], list[str], bool]:
+        """Run DB + file + WAL truncate + ResponseStore + sessions.json cleanup for *all_ids*,
+        clearing ``pending_session_purges`` ONLY when every step and both WAL checkpoints succeed.
+        Returns ``(purged_ids, errors, failed_files, wal_busy)``."""
+        from hermes_state_errors import SessionFileRemovalError, WalCheckpointBusyError
 
-        deadline = time.monotonic() + max(0.0, float(timeout))
-        if tasks_to_wait:
-            remaining = max(0.05, deadline - time.monotonic())
-            with suppress(Exception):
-                done, _ = await asyncio.wait(tasks_to_wait, timeout=remaining)
-                for task in done:
-                    with suppress(BaseException):
-                        task.exception()
+        errors: list[str] = []
+        failed_files: list[str] = []
+        purged_ids: set[str] = set()
+        wal_busy = False
 
-        while extra_agents and time.monotonic() < deadline:
-            still_running = [
-                aid for aid in extra_agents if aid in self._shutdown_interruptible_agents
-            ]
-            if not still_running:
-                break
-            await asyncio.sleep(0.05)
+        try:
+            purged_ids.update(
+                db.purge_sessions(
+                    all_ids,
+                    sessions_dir=sessions_dir,
+                    strict_files=True,
+                    hermes_home=home,
+                    root_session_id=root_session_id,
+                    clear_pending=False,
+                )
+            )
+        except WalCheckpointBusyError as exc:
+            wal_busy = True
+            errors.append(str(exc))
+        except SessionFileRemovalError as exc:
+            failed_files.extend(exc.failed_files)
+            errors.append(str(exc))
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            errors.append(f"state.db purge failed: {exc}")
 
-        return aborted
+        if response_store is not None:
+            try:
+                purged_ids.update(response_store.purge_sessions(all_ids))
+            except WalCheckpointBusyError as exc:
+                wal_busy = True
+                errors.append(str(exc))
+            except (OSError, sqlite3.Error, RuntimeError) as exc:
+                errors.append(f"response_store purge failed: {exc}")
+
+        try:
+            purged_ids.update(self._purge_sessions_json(sessions_dir, set(all_ids)))
+            self._evict_gateway_session_store_entries(set(all_ids))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            failed_files.append(str(sessions_dir / "sessions.json"))
+            errors.append(f"sessions.json purge failed: {exc}")
+
+        if not errors and not failed_files:
+            try:
+                db.clear_pending_session_purges(all_ids)
+                if pending_ids:
+                    purged_ids.update(pending_ids)
+            except WalCheckpointBusyError as exc:
+                wal_busy = True
+                errors.append(str(exc))
+            except (OSError, sqlite3.Error, RuntimeError) as exc:
+                errors.append(f"pending_session_purges cleanup failed: {exc}")
+
+        return sorted(purged_ids), errors, failed_files, wal_busy
 
     @_require_auth
     async def _handle_delete_session(self, request: "web.Request") -> "web.Response":
         """DELETE /api/sessions/{session_id}."""
         from hermes_constants import get_hermes_home
-        from hermes_state_errors import SessionFileRemovalError
 
         session_id = request.match_info["session_id"]
-        session, err = await self._get_existing_session_or_404(session_id)
-        if err:
-            return err
         db = await self._ensure_session_db_async()
         if db is None:
             return self._session_db_unavailable()
+
+        def _resolve_delete_targets():
+            existing = db.get_session(session_id)
+            pending = db.get_pending_session_purges(root_session_id=session_id)
+            if existing is None and not pending:
+                return None, [], set()
+            seeds = {session_id} | set(pending)
+            lineage = db.expand_session_lineage(sorted(seeds))
+            return existing, sorted(set(lineage) | set(pending)), set(pending)
+
+        try:
+            existing, all_ids, pending_ids = await asyncio.to_thread(_resolve_delete_targets)
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            return web.json_response(
+                {"ok": False, "error": f"Failed to resolve session delete targets: {exc}", "failed_files": []},
+                status=500,
+            )
+
+        if existing is None and not pending_ids:
+            return _error_response(f"Session not found: {session_id}", 404, code="session_not_found")
+
         home = get_hermes_home()
         sessions_dir = home / "sessions"
         profile = _api_request_profile.get()
         response_store = self._resolve_response_store_for_purge(home, profile)
 
-        def _do_delete():
-            lineage_ids = db.expand_session_lineage([session_id])
-            errors: list[str] = []
-            failed_files: list[str] = []
-            deleted = False
-            try:
-                deleted = db.delete_session(
-                    session_id,
-                    sessions_dir=sessions_dir,
-                    strict_files=True,
-                    cascade_lineage=True,
-                    checkpoint_wal=True,
-                    hermes_home=home,
+        fenced = self._fence_purging_sessions(all_ids)
+        try:
+            still_active = await self._abort_active_runs_for_sessions(set(all_ids))
+            if still_active:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "active_runs_still_draining",
+                        "active_session_ids": still_active,
+                    },
+                    status=409,
                 )
-            except SessionFileRemovalError as exc:
-                failed_files.extend(exc.failed_files)
-                errors.append(str(exc))
-            except (OSError, sqlite3.Error, RuntimeError) as exc:
-                errors.append(f"state.db delete failed: {exc}")
 
-            if response_store is not None and lineage_ids:
-                try:
-                    response_store.purge_sessions(lineage_ids)
-                except (OSError, sqlite3.Error, RuntimeError) as exc:
-                    errors.append(f"response_store purge failed: {exc}")
-
-            if lineage_ids:
-                try:
-                    self._purge_sessions_json(sessions_dir, set(lineage_ids))
-                    self._evict_gateway_session_store_entries(set(lineage_ids))
-                except (OSError, ValueError, json.JSONDecodeError) as exc:
-                    failed_files.append(str(sessions_dir / "sessions.json"))
-                    errors.append(f"sessions.json purge failed: {exc}")
-
-            return deleted, errors, failed_files
-
-        deleted, errors, failed_files = await asyncio.to_thread(_do_delete)
-        if errors or failed_files:
+            purged_ids, errors, failed_files, wal_busy = await asyncio.to_thread(
+                self._run_storage_purge_sync,
+                db,
+                all_ids,
+                sessions_dir=sessions_dir,
+                home=home,
+                response_store=response_store,
+                root_session_id=session_id,
+                pending_ids=pending_ids,
+            )
+            if errors or failed_files:
+                error_code = (
+                    "wal_checkpoint_busy"
+                    if wal_busy and not failed_files
+                    else ("; ".join(errors) if errors else "Failed to delete session")
+                )
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": error_code,
+                        "failed_files": sorted(set(failed_files)),
+                    },
+                    status=500,
+                )
             return web.json_response(
                 {
-                    "ok": False,
-                    "error": "; ".join(errors) if errors else "Failed to delete session",
-                    "failed_files": sorted(set(failed_files)),
-                },
-                status=500,
+                    "object": "hermes.session.deleted",
+                    "id": session_id,
+                    "deleted": bool(purged_ids or existing is not None or pending_ids),
+                }
             )
-        return web.json_response({"object": "hermes.session.deleted", "id": session_id, "deleted": bool(deleted)})
+        finally:
+            self._unfence_purging_sessions(fenced)
 
     @_require_auth
     async def _handle_purge_sessions_by_tools(self, request: "web.Request") -> "web.Response":
@@ -4486,27 +4748,39 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         transcript files, FTS indexes, response store, and sessions.json entries) matching
         any requested tool name or explicit seed session ID."""
         from hermes_constants import get_hermes_home
-        from hermes_state_errors import SessionFileRemovalError
 
         body, err = await self._read_json_body(request)
         if err:
             return err
 
-        raw_tool_names = body.get("tool_names")
-        if raw_tool_names is None:
-            tool_names: list[str] = []
-        elif isinstance(raw_tool_names, list) and all(isinstance(t, str) for t in raw_tool_names):
-            tool_names = [t.strip() for t in raw_tool_names if t.strip()]
-        else:
-            return _error_response("'tool_names' must be a list of strings", 400, code="invalid_tool_names")
+        def _parse_str_list(field: str, code: str) -> tuple[Optional[list[str]], Optional["web.Response"]]:
+            raw = body.get(field)
+            if raw is None:
+                return [], None
+            if isinstance(raw, list) and all(isinstance(v, str) for v in raw):
+                return [v.strip() for v in raw if v.strip()], None
+            return None, _error_response(f"'{field}' must be a list of strings", 400, code=code)
 
-        raw_session_ids = body.get("session_ids")
-        if raw_session_ids is None:
-            session_ids: list[str] = []
-        elif isinstance(raw_session_ids, list) and all(isinstance(s, str) for s in raw_session_ids):
-            session_ids = [s.strip() for s in raw_session_ids if s.strip()]
-        else:
-            return _error_response("'session_ids' must be a list of strings", 400, code="invalid_session_ids")
+        tool_names, err = _parse_str_list("tool_names", "invalid_tool_names")
+        if err:
+            return err
+        session_ids, err = _parse_str_list("session_ids", "invalid_session_ids")
+        if err:
+            return err
+        exclude_session_ids, err = _parse_str_list("exclude_session_ids", "invalid_exclude_session_ids")
+        if err:
+            return err
+        audit_tool_names, err = _parse_str_list(
+            "audit_unattributed_tool_names", "invalid_audit_tool_names"
+        )
+        if err:
+            return err
+        known_session_ids, err = _parse_str_list("known_session_ids", "invalid_known_session_ids")
+        if err:
+            return err
+
+        assert tool_names is not None and session_ids is not None
+        assert exclude_session_ids is not None and audit_tool_names is not None and known_session_ids is not None
 
         if not tool_names and not session_ids:
             return _error_response(
@@ -4527,80 +4801,120 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         sessions_dir = home / "sessions"
         profile = _api_request_profile.get()
         response_store = self._resolve_response_store_for_purge(home, profile)
+        explicit_set = set(session_ids)
+        effective_excludes = set(exclude_session_ids) - explicit_set
 
         try:
-            def _find_targets() -> list[str]:
-                matched = db.find_sessions_by_tools(tool_names) if tool_names else []
-                seed_ids = set(session_ids) | set(matched)
+            def _find_targets() -> tuple[list[str], set[str]]:
+                matched = (
+                    set(db.find_sessions_by_tools(tool_names)) - effective_excludes
+                    if tool_names
+                    else set()
+                )
+                pending: set[str] = set()
+                if session_ids:
+                    pending.update(db.get_pending_session_purges(session_ids=session_ids))
+                if tool_names:
+                    pending.update(
+                        db.get_pending_session_purges(exclude_session_ids=sorted(effective_excludes))
+                    )
+                seed_ids = explicit_set | matched | pending
                 if not seed_ids:
-                    return []
-                return db.expand_session_lineage(sorted(seed_ids))
+                    return [], set()
+                expanded = set(db.expand_session_lineage(sorted(seed_ids))) | pending
+                if effective_excludes:
+                    expanded -= effective_excludes
+                return sorted(expanded), pending & expanded
 
-            all_ids = await asyncio.to_thread(_find_targets)
+            all_ids, pending_ids = await asyncio.to_thread(_find_targets)
         except (OSError, sqlite3.Error, RuntimeError) as exc:
             return web.json_response(
                 {"ok": False, "error": f"Failed to resolve purge targets: {exc}", "failed_files": []},
                 status=500,
             )
 
+        def _audit_unattributed(purged_scope: list[str]) -> Optional[list[str]]:
+            if not audit_tool_names:
+                return None
+            remaining_tool_sessions = set(db.find_sessions_by_tools(audit_tool_names))
+            return sorted(remaining_tool_sessions - set(known_session_ids) - set(purged_scope))
+
         if not all_ids:
-            return web.json_response({"ok": True, "purged_session_ids": [], "purged_session_count": 0})
-
-        if abort_active_runs:
-            await self._abort_active_runs_for_sessions(set(all_ids))
-
-        def _do_purge():
-            errors: list[str] = []
-            failed_files: list[str] = []
-            purged_ids: set[str] = set()
-
-            try:
-                purged_ids.update(
-                    db.purge_sessions(
-                        all_ids,
-                        sessions_dir=sessions_dir,
-                        strict_files=True,
-                        hermes_home=home,
-                    )
-                )
-            except SessionFileRemovalError as exc:
-                failed_files.extend(exc.failed_files)
-                errors.append(str(exc))
-            except (OSError, sqlite3.Error, RuntimeError) as exc:
-                errors.append(f"state.db purge failed: {exc}")
-
-            if response_store is not None:
+            response_payload: Dict[str, Any] = {
+                "ok": True,
+                "purged_session_ids": [],
+                "purged_session_count": 0,
+            }
+            if audit_tool_names:
                 try:
-                    purged_ids.update(response_store.purge_sessions(all_ids))
+                    response_payload["unattributed_session_ids"] = await asyncio.to_thread(
+                        _audit_unattributed, []
+                    )
                 except (OSError, sqlite3.Error, RuntimeError) as exc:
-                    errors.append(f"response_store purge failed: {exc}")
+                    return web.json_response(
+                        {"ok": False, "error": f"Unattributed session audit failed: {exc}", "failed_files": []},
+                        status=500,
+                    )
+            return web.json_response(response_payload)
 
-            try:
-                purged_ids.update(self._purge_sessions_json(sessions_dir, set(all_ids)))
-                self._evict_gateway_session_store_entries(set(all_ids))
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
-                failed_files.append(str(sessions_dir / "sessions.json"))
-                errors.append(f"sessions.json purge failed: {exc}")
+        fenced = self._fence_purging_sessions(all_ids)
+        try:
+            if abort_active_runs:
+                still_active = await self._abort_active_runs_for_sessions(set(all_ids))
+                if still_active:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error": "active_runs_still_draining",
+                            "active_session_ids": still_active,
+                        },
+                        status=409,
+                    )
 
-            return sorted(purged_ids), errors, failed_files
-
-        purged_session_ids, errors, failed_files = await asyncio.to_thread(_do_purge)
-        if errors or failed_files:
-            return web.json_response(
-                {
-                    "ok": False,
-                    "error": "; ".join(errors) if errors else "Session purge failed",
-                    "failed_files": sorted(set(failed_files)),
-                },
-                status=500,
+            root_anchor = session_ids[0] if session_ids else all_ids[0]
+            purged_session_ids, errors, failed_files, wal_busy = await asyncio.to_thread(
+                self._run_storage_purge_sync,
+                db,
+                all_ids,
+                sessions_dir=sessions_dir,
+                home=home,
+                response_store=response_store,
+                root_session_id=root_anchor,
+                pending_ids=pending_ids,
             )
-        return web.json_response(
-            {
+            if errors or failed_files:
+                error_code = (
+                    "wal_checkpoint_busy"
+                    if wal_busy and not failed_files
+                    else ("; ".join(errors) if errors else "Session purge failed")
+                )
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": error_code,
+                        "failed_files": sorted(set(failed_files)),
+                    },
+                    status=500,
+                )
+
+            response_payload = {
                 "ok": True,
                 "purged_session_ids": purged_session_ids,
                 "purged_session_count": len(purged_session_ids),
             }
-        )
+            if audit_tool_names:
+                try:
+                    response_payload["unattributed_session_ids"] = await asyncio.to_thread(
+                        _audit_unattributed, all_ids
+                    )
+                except (OSError, sqlite3.Error, RuntimeError) as exc:
+                    return web.json_response(
+                        {"ok": False, "error": f"Unattributed session audit failed: {exc}", "failed_files": []},
+                        status=500,
+                    )
+            return web.json_response(response_payload)
+        finally:
+            self._unfence_purging_sessions(fenced)
 
     @_require_auth
     async def _handle_session_messages(self, request: "web.Request") -> "web.Response":
@@ -4639,6 +4953,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     async def _handle_fork_session(self, request: "web.Request") -> "web.Response":
         """POST /api/sessions/{session_id}/fork — branch via current SessionDB primitives."""
         source_id = request.match_info["session_id"]
+        purging_err = self._session_purging_response(source_id)
+        if purging_err is not None:
+            return purging_err
         # A fork would keep the history of a room session under an ordinary id.
         room_refusal = await self._room_session_refusal(source_id)
         if room_refusal is not None:
@@ -4691,6 +5008,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if key_err is not None:
             return None, key_err
         session_id = request.match_info["session_id"]
+        purging_err = self._session_purging_response(session_id)
+        if purging_err is not None:
+            return None, purging_err
         # A room session runs only with its room policy (POST /v1/room-runs).
         room_refusal = await self._room_session_refusal(session_id)
         if room_refusal is not None:

@@ -672,6 +672,9 @@ class OpenAICompatRoutesMixin:
             if len(provided_session_id) > self._MAX_SESSION_HEADER_LEN:
                 return _invalid_request("Session ID too long")
             # A room session runs only with its room policy (POST /v1/room-runs).
+            purging_err = self._session_purging_response(provided_session_id)
+            if purging_err is not None:
+                return purging_err
             room_refusal = await self._room_session_refusal(provided_session_id)
             if room_refusal is not None:
                 return room_refusal
@@ -686,6 +689,9 @@ class OpenAICompatRoutesMixin:
                     # the delivery writer (gateway/wake.py) and /v1/runs use; fails open.
                     from gateway.platforms.api_server_runs import _resolve_live_session_id
                     session_id = await _resolve_live_session_id(self, provided_session_id)
+                    purging_err = self._session_purging_response(session_id)
+                    if purging_err is not None:
+                        return purging_err
                     history = await asyncio.to_thread(db.get_messages_as_conversation, session_id)
             except Exception as e:
                 logger.warning("Failed to load session history for %s: %s", session_id, e)
@@ -696,6 +702,9 @@ class OpenAICompatRoutesMixin:
             first_user = next(
                 (cm.get("content", "") for cm in conversation_messages if cm.get("role") == "user"), "")
             session_id = _derive_chat_session_id(system_prompt, first_user)
+            purging_err = self._session_purging_response(session_id)
+            if purging_err is not None:
+                return purging_err
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:29]}"
         model_name = body.get("model", self._model_name)
         created = int(time.time())
@@ -1088,6 +1097,9 @@ class OpenAICompatRoutesMixin:
             stored_session_id
             or await asyncio.to_thread(self._declared_conversation_session, gateway_session_key)
             or str(uuid.uuid4()))
+        purging_err = self._session_purging_response(session_id, stored_session_id)
+        if purging_err is not None:
+            return purging_err
         stream = _coerce_request_bool(body.get("stream"), default=False)
         if stored_session_id or _declared_selected:
             room_refusal = await self._room_session_refusal(session_id)
