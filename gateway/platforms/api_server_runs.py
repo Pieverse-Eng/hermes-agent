@@ -1440,6 +1440,15 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             status = "interrupted"
             fields = {"error": "Gateway shutdown interrupted the run."}
             extra = {}
+        agent = self._active_run_agents.get(run_id)
+        if agent is not None and status != "cancelled":
+            # The worker drains steer input before running its final hooks. An API
+            # steer can still arrive during those hooks. Drain again on the gateway
+            # loop, with no await between this drain and publishing terminal status.
+            trailing = agent._drain_pending_steer()
+            if isinstance(trailing, str) and trailing:
+                pending = extra.get("pending_steer")
+                extra = {**extra, "pending_steer": f"{pending}\n{trailing}" if pending else trailing}
         self._set_run_status(run_id, status, **fields, last_event=f"run.{status}", **extra)
         with suppress(Exception):
             run.put_event(_run_event(run_id, f"run.{status}", **fields, **extra))
@@ -1982,6 +1991,16 @@ async def _handle_steer_run(self, request: "web.Request", *, _api_server) -> "we
     body, err = await self._read_json_body(request)
     if err:
         return err
+    # The request body can yield to completion or Stop. Recheck the owned run
+    # before touching the agent or updating its status.
+    run_id, status, agent, _, err = _load_owned_run(
+        self, request, _api_server=_api_server, permission=None, active_fallback=False)
+    if err is not None:
+        return err
+    if status.get("status") != "running" or run_id in self._stopping_run_ids or not hasattr(agent, "steer"):
+        return _json_error(
+            _openai_error, f"Run is not currently accepting steer input: {run_id}",
+            code="run_not_accepting_steer", status=409)
     raw_text = body.get("input") or body.get("message") or body.get("text") or ""
     steer_text = _api_server._normalize_chat_content(raw_text).strip()
     if not steer_text:
@@ -1996,7 +2015,12 @@ async def _handle_steer_run(self, request: "web.Request", *, _api_server) -> "we
     if not accepted:
         return _json_error(
             _openai_error, f"Run did not accept steer text: {run_id}", code="steer_not_accepted", status=409)
-    _mark_run_event(self, run_id, "run.steered", accepted=True)
+    # Tool workers can publish an approval concurrently. Steering is input
+    # delivery and must not overwrite that state or clear its approval payload.
+    queue = self._run_streams.get(run_id)
+    if queue is not None:
+        with suppress(Exception):
+            queue.put_nowait(_run_event(run_id, "run.steered", accepted=True))
     return web.json_response({"object": "hermes.run.steer", "run_id": run_id, "accepted": True})
 
 
