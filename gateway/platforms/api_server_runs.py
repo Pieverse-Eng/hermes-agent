@@ -909,9 +909,10 @@ async def _admit_run(self, request, pins, *, _api_server):
     # session that continues a room session (a fork, a compression child) is refused here, before
     # any history or Agent. A Run without a room policy never writes into a room session.
     if not public_room and session_id:
-        purging_err = self._session_purging_response(session_id)
+        writer_res, purging_err = self._acquire_session_writer(session_id)
         if purging_err is not None:
             return purging_err
+        pins.callback(_api_server.release_session_writer, writer_res)
         room_refusal = await self._room_session_refusal(session_id)
         if room_refusal is not None:
             return room_refusal
@@ -946,10 +947,11 @@ async def _admit_run(self, request, pins, *, _api_server):
             return _json_error(
                 _openai_error, "Session history unavailable", code="session_db_unavailable", status=503)
     session_id = selected_session_id or run_id
-    purging_err = self._session_purging_response(session_id, selected_session_id)
+    writer_res2, purging_err = self._acquire_session_writer(session_id, selected_session_id)
     if purging_err is not None:
         self._run_owners.pop(run_id, None)
         return purging_err
+    pins.callback(_api_server.release_session_writer, writer_res2)
     # History loads for the session the request actually selected — including one resolved from
     # a declared X-Hermes-Session-Key, whose persisted delivery rows must reach the next
     # same-key run's context (#98619).  previous_response_id continuations keep their
@@ -1043,9 +1045,10 @@ async def _admit_run(self, request, pins, *, _api_server):
                 _execute_run(self, launch, _api_server=_api_server))
     self._activate_admitted_request()
     task = self._active_run_tasks[run_id] = asyncio.create_task(run_coro)
-    if attachments:
-        # The task owns the pins even if cancelled before its coroutine starts. Once a
-        # worker is submitted, _execute_run stays resident until its thread actually exits.
+    if hasattr(task, "add_done_callback"):
+        # Transfer attachment pins AND session writer reservations to the run task's lifetime
+        # (even if cancelled before its coroutine starts). Once a worker is submitted,
+        # _execute_run stays resident until its thread actually exits.
         held = pins.pop_all()
         task.add_done_callback(lambda _: held.close())
     with suppress(TypeError):

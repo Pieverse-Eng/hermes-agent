@@ -50,9 +50,16 @@ _api_request_browser_control_principal: ContextVar[str] = ContextVar(
 _api_request_browser_control_transport_family: ContextVar[str] = ContextVar(
     "api_server_browser_control_transport_family", default="")
 
-# Process-wide ref-counted session purge fence shared between APIServerAdapter and GatewayRunner.
+# Process-wide ref-counted session purge fence & writer reservation table shared between
+# APIServerAdapter and GatewayRunner under ONE lock so fence vs. write-admission is atomic.
 _PURGING_SESSIONS_LOCK = threading.Lock()
 _PURGING_SESSION_COUNTS: Dict[str, int] = {}
+_ACTIVE_SESSION_WRITERS: Dict[str, int] = {}
+_WRITER_RELEASE_WAITERS: set[tuple[Any, Any]] = set()
+
+
+class SessionPurgingError(RuntimeError):
+    """Raised when a session writer reservation is rejected because the session is purging."""
 
 
 def is_session_purging(*session_ids: Optional[str]) -> bool:
@@ -62,6 +69,94 @@ def is_session_purging(*session_ids: Optional[str]) -> bool:
         return False
     with _PURGING_SESSIONS_LOCK:
         return any(_PURGING_SESSION_COUNTS.get(sid, 0) > 0 for sid in clean)
+
+
+def try_acquire_session_writer(
+    *session_ids: Optional[str],
+    adapter_purging_sessions: Optional[set[str]] = None,
+) -> Optional[tuple[str, ...]]:
+    """Atomically verify none of *session_ids* is fenced for purge AND increment
+    ``_ACTIVE_SESSION_WRITERS`` under ``_PURGING_SESSIONS_LOCK`` before any ``await``.
+    Returns the acquired tuple of IDs, or ``None`` if any ID is currently fenced."""
+    clean = tuple(sorted({sid.strip() for sid in session_ids if isinstance(sid, str) and sid.strip()}))
+    if not clean:
+        return ()
+    with _PURGING_SESSIONS_LOCK:
+        if any(
+            _PURGING_SESSION_COUNTS.get(sid, 0) > 0
+            or (adapter_purging_sessions is not None and sid in adapter_purging_sessions)
+            for sid in clean
+        ):
+            return None
+        for sid in clean:
+            _ACTIVE_SESSION_WRITERS[sid] = _ACTIVE_SESSION_WRITERS.get(sid, 0) + 1
+        return clean
+
+
+def release_session_writer(acquired: Optional[tuple[str, ...]]) -> None:
+    """Release a prior :func:`try_acquire_session_writer` reservation and wake drain waiters
+    whenever any session's active writer count drops to 0."""
+    if not acquired:
+        return
+    waiters_to_notify: list[tuple[Any, Any]] = []
+    with _PURGING_SESSIONS_LOCK:
+        reached_zero = False
+        for sid in acquired:
+            remaining = _ACTIVE_SESSION_WRITERS.get(sid, 0) - 1
+            if remaining <= 0:
+                _ACTIVE_SESSION_WRITERS.pop(sid, None)
+                reached_zero = True
+            else:
+                _ACTIVE_SESSION_WRITERS[sid] = remaining
+        if reached_zero and _WRITER_RELEASE_WAITERS:
+            waiters_to_notify = list(_WRITER_RELEASE_WAITERS)
+    for loop, event in waiters_to_notify:
+        with suppress(Exception):
+            loop.call_soon_threadsafe(event.set)
+
+
+def active_session_writer_ids(session_ids: set[str]) -> set[str]:
+    """Return the subset of *session_ids* currently holding active writer reservations."""
+    if not session_ids:
+        return set()
+    with _PURGING_SESSIONS_LOCK:
+        return {sid for sid in session_ids if _ACTIVE_SESSION_WRITERS.get(sid, 0) > 0}
+
+
+@contextmanager
+def acquire_session_writer(
+    *session_ids: Optional[str],
+    adapter_purging_sessions: Optional[set[str]] = None,
+):
+    """Context manager that atomically fences against concurrent purge and holds an active
+    writer reservation for *session_ids* until exit."""
+    acquired = try_acquire_session_writer(
+        *session_ids, adapter_purging_sessions=adapter_purging_sessions
+    )
+    if acquired is None:
+        raise SessionPurgingError("session_purging")
+    try:
+        yield acquired
+    finally:
+        release_session_writer(acquired)
+
+
+def _with_session_writer(param: str = "session_id"):
+    """Route decorator: atomically acquire a writer reservation for ``request.match_info[param]``
+    before any ``await``, returning HTTP 409 ``session_purging`` if fenced."""
+    def _decorate(handler):
+        @wraps(handler)
+        async def _wrapped(self, request, *args, **kwargs):
+            sid = request.match_info.get(param)
+            writer_res, purging_err = self._acquire_session_writer(sid)
+            if purging_err is not None:
+                return purging_err
+            try:
+                return await handler(self, request, *args, **kwargs)
+            finally:
+                release_session_writer(writer_res)
+        return _wrapped
+    return _decorate
 
 class _ArtifactScopeFacade:
     """Minimal scope for ``artifact_scope_key``: server-derived principal + session + transport family."""
@@ -1345,9 +1440,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # Admitted requests not yet in agent bookkeeping, so shutdown drain counts them.
         self._pending_agent_requests: int = 0
         # Session purge fence: blocks new writes/runs while active runs drain and storage purges.
+        # Shares _PURGING_SESSIONS_LOCK so purge-fence + writer-reservation checks are atomic.
         self._purging_sessions: set[str] = set()
         self._purging_session_counts: Dict[str, int] = {}
-        self._purging_sessions_lock = threading.Lock()
+        self._purging_sessions_lock = _PURGING_SESSIONS_LOCK
         self._purge_drain_timeout: float = 5.0
         # Shared broker; this adapter maps HTTP registration + controller WS onto it.
         self._browser_control_broker = get_browser_control_broker()
@@ -4205,12 +4301,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
 
     @_require_auth
+    @_with_session_writer("session_id")
     async def _handle_patch_session(self, request: "web.Request") -> "web.Response":
         """PATCH /api/sessions/{session_id} — update client-safe session metadata."""
         session_id = request.match_info["session_id"]
-        purging_err = self._session_purging_response(session_id)
-        if purging_err is not None:
-            return purging_err
         session, err = await self._get_existing_session_or_404(session_id)
         if err:
             return err
@@ -4330,16 +4424,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return None
 
     def _fence_purging_sessions(self, session_ids: List[str] | set[str]) -> set[str]:
-        """Add *session_ids* to the server-level and process-wide purge fence."""
+        """Atomically add *session_ids* to the server-level and process-wide purge fence."""
         clean = {sid.strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()}
         if not clean:
             return set()
-        with self._purging_sessions_lock:
+        with _PURGING_SESSIONS_LOCK:
             for sid in clean:
                 self._purging_session_counts[sid] = self._purging_session_counts.get(sid, 0) + 1
                 self._purging_sessions.add(sid)
-        with _PURGING_SESSIONS_LOCK:
-            for sid in clean:
                 _PURGING_SESSION_COUNTS[sid] = _PURGING_SESSION_COUNTS.get(sid, 0) + 1
         return clean
 
@@ -4348,7 +4440,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         clean = {sid.strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()}
         if not clean:
             return
-        with self._purging_sessions_lock:
+        with _PURGING_SESSIONS_LOCK:
             for sid in clean:
                 remaining = self._purging_session_counts.get(sid, 0) - 1
                 if remaining <= 0:
@@ -4356,29 +4448,39 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     self._purging_sessions.discard(sid)
                 else:
                     self._purging_session_counts[sid] = remaining
-        with _PURGING_SESSIONS_LOCK:
-            for sid in clean:
-                remaining = _PURGING_SESSION_COUNTS.get(sid, 0) - 1
-                if remaining <= 0:
+                global_remaining = _PURGING_SESSION_COUNTS.get(sid, 0) - 1
+                if global_remaining <= 0:
                     _PURGING_SESSION_COUNTS.pop(sid, None)
                 else:
-                    _PURGING_SESSION_COUNTS[sid] = remaining
+                    _PURGING_SESSION_COUNTS[sid] = global_remaining
 
     def _is_session_purging(self, *session_ids: Optional[str]) -> bool:
         """True if any of *session_ids* is fenced in this adapter or process-wide."""
         clean = [sid.strip() for sid in session_ids if isinstance(sid, str) and sid.strip()]
         if not clean:
             return False
-        with self._purging_sessions_lock:
-            if any(sid in self._purging_sessions for sid in clean):
-                return True
-        return is_session_purging(*clean)
+        with _PURGING_SESSIONS_LOCK:
+            return any(
+                sid in self._purging_sessions or _PURGING_SESSION_COUNTS.get(sid, 0) > 0
+                for sid in clean
+            )
 
     def _session_purging_response(self, *session_ids: Optional[str]) -> Optional["web.Response"]:
         """Return HTTP 409 ``session_purging`` when any candidate session ID is fenced."""
         if self._is_session_purging(*session_ids):
             return web.json_response({"ok": False, "error": "session_purging"}, status=409)
         return None
+
+    def _acquire_session_writer(
+        self, *session_ids: Optional[str]
+    ) -> tuple[Optional[tuple[str, ...]], Optional["web.Response"]]:
+        """Atomically verify none of *session_ids* is fenced and reserve an active writer slot."""
+        acquired = try_acquire_session_writer(
+            *session_ids, adapter_purging_sessions=self._purging_sessions
+        )
+        if acquired is None:
+            return None, web.json_response({"ok": False, "error": "session_purging"}, status=409)
+        return acquired, None
 
     def _collect_active_writers_for_sessions(self, session_ids: set[str]) -> Dict[str, Any]:
         """Snapshot every active API run, in-flight agent, and GatewayRunner writer touching
@@ -4489,6 +4591,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         active_sids.update(sid for sid, _ in gateway_agents)
         active_sids.update(sid for sid, _, _ in gateway_deferred)
         active_sids.update(gateway_inflight_sids)
+        active_sids.update(active_session_writer_ids(session_ids))
 
         return {
             "run_sessions": run_sessions,
@@ -4501,11 +4604,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         }
 
     async def _abort_active_runs_for_sessions(
-        self, session_ids: set[str], *, timeout: Optional[float] = None
+        self, session_ids: set[str], *, abort: bool = True, timeout: Optional[float] = None
     ) -> list[str]:
-        """Interrupt and cancel any active ``/v1/runs`` tasks, in-flight API agents, or
+        """Drain active writer reservations, ``/v1/runs`` tasks, in-flight API agents, and
         ``GatewayRunner`` writers matching *session_ids*, waiting up to *timeout* seconds for
-        them to exit/settle. Returns sorted session IDs that are STILL active on timeout."""
+        them to exit/settle. When *abort* is True, also sends interrupt/cancel signals; when
+        *abort* is False, waits passively without interrupting. Returns sorted session IDs that
+        are STILL active on timeout."""
         if not session_ids:
             return []
         wait_timeout = (
@@ -4519,76 +4624,92 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         waitables: list[asyncio.Future] = []
 
         for run_id in list(snapshot["run_sessions"]):
-            gate = self._run_live_handoffs.get(run_id)
-            if gate is not None:
+            if abort:
+                gate = self._run_live_handoffs.get(run_id)
+                if gate is not None:
+                    with suppress(Exception):
+                        await asyncio.to_thread(gate.withdraw)
+                broker = self._run_host_tools.get(run_id)
+                if broker is not None:
+                    with suppress(Exception):
+                        broker.close()
+                _api_runs._set_run_status(self, run_id, "stopping", last_event="run.stopping")
+                self._stopping_run_ids.add(run_id)
                 with suppress(Exception):
-                    await asyncio.to_thread(gate.withdraw)
-            broker = self._run_host_tools.get(run_id)
-            if broker is not None:
-                with suppress(Exception):
-                    broker.close()
-            _api_runs._set_run_status(self, run_id, "stopping", last_event="run.stopping")
-            self._stopping_run_ids.add(run_id)
-            with suppress(Exception):
-                from tools.clarify_gateway import clear_session
-                clear_session(run_id)
-            approval_key = self._run_approval_sessions.get(run_id)
-            if approval_key:
-                with suppress(Exception):
-                    from tools.approval import resolve_gateway_approval
-                    resolve_gateway_approval(approval_key, "deny", resolve_all=True)
-            agent = snapshot["active_run_agents"].get(run_id)
-            if agent is not None and id(agent) not in interrupted_agent_ids:
+                    from tools.clarify_gateway import clear_session
+                    clear_session(run_id)
+                approval_key = self._run_approval_sessions.get(run_id)
+                if approval_key:
+                    with suppress(Exception):
+                        from tools.approval import resolve_gateway_approval
+                        resolve_gateway_approval(approval_key, "deny", resolve_all=True)
+                agent = snapshot["active_run_agents"].get(run_id)
+                if agent is not None and id(agent) not in interrupted_agent_ids:
+                    interrupted_agent_ids.add(id(agent))
+                    with suppress(Exception):
+                        request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
+                    with suppress(Exception):
+                        _reap_disconnected_agent_processes(agent, source="api_server_session_purge")
+            task = snapshot["active_tasks"].get(run_id)
+            if task is not None and not task.done():
+                if abort:
+                    task.cancel()
+                waitables.append(task)
+
+        if abort:
+            for _, (_, agent) in snapshot["shutdown_agents"].items():
+                if agent is None or id(agent) in interrupted_agent_ids:
+                    continue
                 interrupted_agent_ids.add(id(agent))
                 with suppress(Exception):
                     request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
                 with suppress(Exception):
                     _reap_disconnected_agent_processes(agent, source="api_server_session_purge")
-            task = snapshot["active_tasks"].get(run_id)
-            if task is not None and not task.done():
-                task.cancel()
-                waitables.append(task)
 
-        for _, (_, agent) in snapshot["shutdown_agents"].items():
-            if agent is None or id(agent) in interrupted_agent_ids:
-                continue
-            interrupted_agent_ids.add(id(agent))
-            with suppress(Exception):
-                request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
-            with suppress(Exception):
-                _reap_disconnected_agent_processes(agent, source="api_server_session_purge")
-
-        for _, agent in snapshot["gateway_agents"]:
-            if agent is None or id(agent) in interrupted_agent_ids:
-                continue
-            interrupted_agent_ids.add(id(agent))
-            with suppress(Exception):
-                request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
+            for _, agent in snapshot["gateway_agents"]:
+                if agent is None or id(agent) in interrupted_agent_ids:
+                    continue
+                interrupted_agent_ids.add(id(agent))
+                with suppress(Exception):
+                    request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
 
         for _, fut, agent in snapshot["gateway_deferred"]:
-            if agent is not None and id(agent) not in interrupted_agent_ids:
+            if abort and agent is not None and id(agent) not in interrupted_agent_ids:
                 interrupted_agent_ids.add(id(agent))
                 with suppress(Exception):
                     request_hard_interrupt(agent, "Session purged via API", tool_reason="session purge")
             if fut is not None and not fut.done():
                 waitables.append(fut)
 
-        deadline = time.monotonic() + max(0.0, wait_timeout)
-        while True:
-            pending_waitables = [w for w in waitables if not w.done()]
-            remaining = deadline - time.monotonic()
-            if pending_waitables and remaining > 0:
-                with suppress(Exception):
-                    done, _ = await asyncio.wait(pending_waitables, timeout=min(0.05, remaining))
-                    for item in done:
-                        with suppress(BaseException):
-                            item.exception()
-            current = self._collect_active_writers_for_sessions(session_ids)
-            if not current["active_session_ids"]:
-                return []
-            if time.monotonic() >= deadline:
-                return sorted(current["active_session_ids"])
-            await asyncio.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
+        loop = asyncio.get_running_loop()
+        release_event = asyncio.Event()
+        waiter_entry = (loop, release_event)
+        with _PURGING_SESSIONS_LOCK:
+            _WRITER_RELEASE_WAITERS.add(waiter_entry)
+        try:
+            deadline = time.monotonic() + max(0.0, wait_timeout)
+            while True:
+                release_event.clear()
+                current = self._collect_active_writers_for_sessions(session_ids)
+                if not current["active_session_ids"]:
+                    return []
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return sorted(current["active_session_ids"])
+                pending_waitables = [w for w in waitables if not w.done()]
+                slice_timeout = min(0.05, remaining)
+                if pending_waitables:
+                    with suppress(Exception):
+                        done, _ = await asyncio.wait(pending_waitables, timeout=slice_timeout)
+                        for item in done:
+                            with suppress(BaseException):
+                                item.exception()
+                else:
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(release_event.wait(), timeout=slice_timeout)
+        finally:
+            with _PURGING_SESSIONS_LOCK:
+                _WRITER_RELEASE_WAITERS.discard(waiter_entry)
 
     def _run_storage_purge_sync(
         self,
@@ -4599,6 +4720,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         home: Path,
         response_store: Optional["ResponseStore"],
         root_session_id: Optional[str] = None,
+        operation_id: str = "",
         pending_ids: Optional[set[str]] = None,
     ) -> tuple[list[str], list[str], list[str], bool]:
         """Run DB + file + WAL truncate + ResponseStore + sessions.json cleanup for *all_ids*,
@@ -4619,6 +4741,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     strict_files=True,
                     hermes_home=home,
                     root_session_id=root_session_id,
+                    operation_id=operation_id,
                     clear_pending=False,
                 )
             )
@@ -4666,13 +4789,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         from hermes_constants import get_hermes_home
 
         session_id = request.match_info["session_id"]
+        operation_id = f"delete:{session_id}"
         db = await self._ensure_session_db_async()
         if db is None:
             return self._session_db_unavailable()
 
         def _resolve_delete_targets():
             existing = db.get_session(session_id)
-            pending = db.get_pending_session_purges(root_session_id=session_id)
+            pending = db.get_pending_session_purges(
+                root_session_id=session_id, operation_id=operation_id
+            )
             if existing is None and not pending:
                 return None, [], set()
             seeds = {session_id} | set(pending)
@@ -4697,7 +4823,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         fenced = self._fence_purging_sessions(all_ids)
         try:
-            still_active = await self._abort_active_runs_for_sessions(set(all_ids))
+            still_active = await self._abort_active_runs_for_sessions(set(all_ids), abort=True)
             if still_active:
                 return web.json_response(
                     {
@@ -4716,6 +4842,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 home=home,
                 response_store=response_store,
                 root_session_id=session_id,
+                operation_id=operation_id,
                 pending_ids=pending_ids,
             )
             if errors or failed_files:
@@ -4746,7 +4873,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     async def _handle_purge_sessions_by_tools(self, request: "web.Request") -> "web.Response":
         """POST /api/sessions/purge-by-tools — purge every session (plus full lineage,
         transcript files, FTS indexes, response store, and sessions.json entries) matching
-        any requested tool name or explicit seed session ID."""
+        any requested tool name or explicit seed session ID, and/or audit unattributed sessions."""
         from hermes_constants import get_hermes_home
 
         body, err = await self._read_json_body(request)
@@ -4779,12 +4906,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if err:
             return err
 
+        raw_purge_id = body.get("purge_id")
+        if raw_purge_id is None:
+            purge_id = ""
+        elif isinstance(raw_purge_id, str):
+            purge_id = raw_purge_id.strip()
+        else:
+            return _error_response("'purge_id' must be a string", 400, code="invalid_purge_id")
+
         assert tool_names is not None and session_ids is not None
         assert exclude_session_ids is not None and audit_tool_names is not None and known_session_ids is not None
 
-        if not tool_names and not session_ids:
+        if not tool_names and not session_ids and not audit_tool_names and not purge_id:
             return _error_response(
-                "'tool_names' or 'session_ids' must be a non-empty list",
+                "'tool_names', 'session_ids', 'audit_unattributed_tool_names', or 'purge_id' must be provided",
                 400,
                 code="missing_purge_criteria",
             )
@@ -4804,6 +4939,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         explicit_set = set(session_ids)
         effective_excludes = set(exclude_session_ids) - explicit_set
 
+        if purge_id:
+            operation_id = f"purge:{purge_id}"
+        elif tool_names or session_ids:
+            key_blob = json.dumps(
+                {"tool_names": sorted(set(tool_names)), "session_ids": sorted(explicit_set)},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            operation_id = f"tools:{hashlib.sha256(key_blob).hexdigest()[:32]}"
+        else:
+            operation_id = ""
+
         try:
             def _find_targets() -> tuple[list[str], set[str]]:
                 matched = (
@@ -4812,11 +4958,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     else set()
                 )
                 pending: set[str] = set()
-                if session_ids:
-                    pending.update(db.get_pending_session_purges(session_ids=session_ids))
-                if tool_names:
+                if operation_id or session_ids:
                     pending.update(
-                        db.get_pending_session_purges(exclude_session_ids=sorted(effective_excludes))
+                        db.get_pending_session_purges(
+                            operation_id=operation_id or None,
+                            session_ids=session_ids or None,
+                            exclude_session_ids=sorted(effective_excludes),
+                        )
                     )
                 seed_ids = explicit_set | matched | pending
                 if not seed_ids:
@@ -4859,17 +5007,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         fenced = self._fence_purging_sessions(all_ids)
         try:
-            if abort_active_runs:
-                still_active = await self._abort_active_runs_for_sessions(set(all_ids))
-                if still_active:
-                    return web.json_response(
-                        {
-                            "ok": False,
-                            "error": "active_runs_still_draining",
-                            "active_session_ids": still_active,
-                        },
-                        status=409,
-                    )
+            # Always drain active writers/runs before deleting rows; abort_active_runs=False
+            # skips sending interrupt/cancel signals but still waits and fails closed (409) on timeout.
+            still_active = await self._abort_active_runs_for_sessions(
+                set(all_ids), abort=abort_active_runs
+            )
+            if still_active:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "active_runs_still_draining",
+                        "active_session_ids": still_active,
+                    },
+                    status=409,
+                )
 
             root_anchor = session_ids[0] if session_ids else all_ids[0]
             purged_session_ids, errors, failed_files, wal_busy = await asyncio.to_thread(
@@ -4880,6 +5031,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 home=home,
                 response_store=response_store,
                 root_session_id=root_anchor,
+                operation_id=operation_id,
                 pending_ids=pending_ids,
             )
             if errors or failed_files:
@@ -4950,12 +5102,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "returned": len(messages)}})
 
     @_require_auth
+    @_with_session_writer("session_id")
     async def _handle_fork_session(self, request: "web.Request") -> "web.Response":
         """POST /api/sessions/{session_id}/fork — branch via current SessionDB primitives."""
         source_id = request.match_info["session_id"]
-        purging_err = self._session_purging_response(source_id)
-        if purging_err is not None:
-            return purging_err
         # A fork would keep the history of a room session under an ordinary id.
         room_refusal = await self._room_session_refusal(source_id)
         if room_refusal is not None:
@@ -5236,6 +5386,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return response
 
     @_admit_api_agent_request
+    @_with_session_writer("session_id")
     async def _handle_session_chat(self, request: "web.Request") -> "web.Response":
         """POST /api/sessions/{session_id}/chat — one synchronous agent turn (plus the delivery lanes'
         one bounded re-run of a transient failure; ``hermes peer dm`` is the client)."""
@@ -5281,6 +5432,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             headers=headers)
 
     @_admit_api_agent_request
+    @_with_session_writer("session_id")
     async def _handle_session_chat_stream(self, request: "web.Request") -> "web.StreamResponse":
         """POST /api/sessions/{session_id}/chat/stream — SSE wrapper over _run_agent."""
         limited = self._concurrency_limited_response()
@@ -5438,6 +5590,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 await (asyncio.shield(task) if shield_wait else task)
 
     @_require_auth
+    @_with_session_writer("session_id")
     async def _handle_session_model_lock(self, request: "web.Request") -> "web.Response":
         """POST /api/sessions/{session_id}/model — backend-ack a Browser model lock."""
         session_id = request.match_info["session_id"]

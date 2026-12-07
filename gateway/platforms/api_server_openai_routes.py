@@ -12,7 +12,7 @@ import logging
 import re
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from typing import Any, Dict, List, Optional
 
 try:
@@ -608,11 +608,18 @@ class OpenAICompatRoutesMixin:
 
     async def _handle_chat_completions(self, request: "web.Request") -> "web.Response":
         """POST /v1/chat/completions — OpenAI Chat Completions format."""
+        with ExitStack() as writer_stack:
+            return await self._handle_chat_completions_inner(request, writer_stack)
+
+    async def _handle_chat_completions_inner(
+        self, request: "web.Request", writer_stack: ExitStack
+    ) -> "web.Response":
         from gateway.platforms.api_server import (
             ThreadSafeAsyncQueue, _chat_usage_payload, _coerce_request_bool,
             _content_has_visible_payload, _derive_chat_session_id, _error_response, _invalid_request,
             _multimodal_validation_error, _normalize_chat_content, _normalize_multimodal_content,
-            _openai_error, _redact_api_error_text, _resolve_media_to_data_urls)
+            _openai_error, _redact_api_error_text, _resolve_media_to_data_urls,
+            release_session_writer)
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response()
         if limited is not None:
@@ -672,9 +679,10 @@ class OpenAICompatRoutesMixin:
             if len(provided_session_id) > self._MAX_SESSION_HEADER_LEN:
                 return _invalid_request("Session ID too long")
             # A room session runs only with its room policy (POST /v1/room-runs).
-            purging_err = self._session_purging_response(provided_session_id)
+            writer_res, purging_err = self._acquire_session_writer(provided_session_id)
             if purging_err is not None:
                 return purging_err
+            writer_stack.callback(release_session_writer, writer_res)
             room_refusal = await self._room_session_refusal(provided_session_id)
             if room_refusal is not None:
                 return room_refusal
@@ -689,9 +697,11 @@ class OpenAICompatRoutesMixin:
                     # the delivery writer (gateway/wake.py) and /v1/runs use; fails open.
                     from gateway.platforms.api_server_runs import _resolve_live_session_id
                     session_id = await _resolve_live_session_id(self, provided_session_id)
-                    purging_err = self._session_purging_response(session_id)
-                    if purging_err is not None:
-                        return purging_err
+                    if session_id != provided_session_id:
+                        tip_res, purging_err = self._acquire_session_writer(session_id)
+                        if purging_err is not None:
+                            return purging_err
+                        writer_stack.callback(release_session_writer, tip_res)
                     history = await asyncio.to_thread(db.get_messages_as_conversation, session_id)
             except Exception as e:
                 logger.warning("Failed to load session history for %s: %s", session_id, e)
@@ -702,9 +712,10 @@ class OpenAICompatRoutesMixin:
             first_user = next(
                 (cm.get("content", "") for cm in conversation_messages if cm.get("role") == "user"), "")
             session_id = _derive_chat_session_id(system_prompt, first_user)
-            purging_err = self._session_purging_response(session_id)
+            writer_res, purging_err = self._acquire_session_writer(session_id)
             if purging_err is not None:
                 return purging_err
+            writer_stack.callback(release_session_writer, writer_res)
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:29]}"
         model_name = body.get("model", self._model_name)
         created = int(time.time())
@@ -1005,11 +1016,17 @@ class OpenAICompatRoutesMixin:
 
     async def _handle_responses(self, request: "web.Request") -> "web.Response":
         """POST /v1/responses — OpenAI Responses API format."""
+        with ExitStack() as writer_stack:
+            return await self._handle_responses_inner(request, writer_stack)
+
+    async def _handle_responses_inner(
+        self, request: "web.Request", writer_stack: ExitStack
+    ) -> "web.Response":
         from gateway.platforms.api_server import (
             ThreadSafeAsyncQueue, _auto_truncate_response_history, _coerce_request_bool,
             _content_has_visible_payload, _error_response, _invalid_request,
             _multimodal_validation_error, _normalize_multimodal_content, _redact_api_error_text,
-            _resolve_media_to_data_urls, _responses_usage_payload)
+            _resolve_media_to_data_urls, _responses_usage_payload, release_session_writer)
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response()
         if limited is not None:
@@ -1097,9 +1114,10 @@ class OpenAICompatRoutesMixin:
             stored_session_id
             or await asyncio.to_thread(self._declared_conversation_session, gateway_session_key)
             or str(uuid.uuid4()))
-        purging_err = self._session_purging_response(session_id, stored_session_id)
+        writer_res, purging_err = self._acquire_session_writer(session_id, stored_session_id)
         if purging_err is not None:
             return purging_err
+        writer_stack.callback(release_session_writer, writer_res)
         stream = _coerce_request_bool(body.get("stream"), default=False)
         if stored_session_id or _declared_selected:
             room_refusal = await self._room_session_refusal(session_id)

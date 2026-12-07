@@ -531,6 +531,7 @@ CREATE TABLE IF NOT EXISTS session_turn_leases (
 CREATE TABLE IF NOT EXISTS pending_session_purges (
     session_id TEXT PRIMARY KEY,
     root_session_id TEXT,
+    operation_id TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 
@@ -589,6 +590,8 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
 DEFERRED_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_pending_session_purges_op
+    ON pending_session_purges(operation_id);
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_display_page

@@ -1051,3 +1051,230 @@ async def test_exact_session_ids_without_tool_names_exclude_and_unattributed_aud
         assert db.get_session("sess-acct-b") is not None
         assert b_files["jsonl"].exists()
         assert db.get_session("sess-plain") is not None
+
+
+@pytest.mark.asyncio
+async def test_runs_paused_mid_history_read_blocks_purge_even_with_abort_false(isolated_env, monkeypatch):
+    """A /v1/runs request paused mid-history-read (BEFORE _active_run_tasks registration) holds
+    an atomic writer reservation so concurrent purge sees it, waits/fails closed with HTTP 409
+    active_runs_still_draining, and abort_active_runs=False STILL drains/409s."""
+    import threading
+    from gateway.platforms.api_server import active_session_writer_ids
+
+    env = isolated_env
+    db = env.db
+    adapter = env.adapter
+    adapter._purge_drain_timeout = 0.25
+
+    db.create_session("sess-mid-read", "api_server")
+    db.append_message("sess-mid-read", role="tool", content="gmail", tool_name="google_gmail_read")
+
+    entered_history = threading.Event()
+    release_history = threading.Event()
+    orig_get_conv = db.get_messages_as_conversation
+
+    def paused_get_conv(session_id):
+        if session_id == "sess-mid-read":
+            entered_history.set()
+            release_history.wait(timeout=5.0)
+        return orig_get_conv(session_id)
+
+    monkeypatch.setattr(db, "get_messages_as_conversation", paused_get_conv)
+
+    # Stub _create_agent so once history unblocks, the run completes swiftly without hitting any LLM.
+    class QuickAgent:
+        session_prompt_tokens = 0
+        session_completion_tokens = 0
+        session_total_tokens = 0
+
+        def __init__(self, session_id: str):
+            self.session_id = session_id
+
+        def run_conversation(self, **_kwargs):
+            return {"final_response": "done", "completed": True}
+
+    monkeypatch.setattr(adapter, "_create_agent", lambda **kw: QuickAgent(kw.get("session_id") or "sess-mid-read"))
+
+    app = _build_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        run_req_task = asyncio.create_task(
+            cli.post(
+                "/v1/runs",
+                headers=env.headers,
+                json={"input": "follow up", "session_id": "sess-mid-read"},
+            )
+        )
+        # Wait until /v1/runs is paused inside get_messages_as_conversation (BEFORE run registration)
+        for _ in range(100):
+            if entered_history.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered_history.is_set()
+        assert adapter._active_run_tasks == {}
+        assert active_session_writer_ids({"sess-mid-read"}) == {"sess-mid-read"}
+
+        # 1. Purge with abort_active_runs=True sees the writer reservation and returns 409!
+        p1 = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"], "abort_active_runs": True},
+        )
+        assert p1.status == 409
+        assert await p1.json() == {
+            "ok": False,
+            "error": "active_runs_still_draining",
+            "active_session_ids": ["sess-mid-read"],
+        }
+        assert db.get_session("sess-mid-read") is not None
+
+        # 2. Purge with abort_active_runs=False MUST STILL drain and return 409!
+        p2 = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"], "abort_active_runs": False},
+        )
+        assert p2.status == 409
+        assert await p2.json() == {
+            "ok": False,
+            "error": "active_runs_still_draining",
+            "active_session_ids": ["sess-mid-read"],
+        }
+        assert db.get_session("sess-mid-read") is not None
+
+        # Release history read and let the spawned run task finish cleanly
+        release_history.set()
+        run_resp = await run_req_task
+        assert run_resp.status == 202
+        for _ in range(100):
+            if not active_session_writer_ids({"sess-mid-read"}):
+                break
+            await asyncio.sleep(0.02)
+        assert active_session_writer_ids({"sess-mid-read"}) == set()
+
+        # Now purge succeeds cleanly!
+        p3 = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"], "abort_active_runs": False},
+        )
+        assert p3.status == 200
+        assert (await p3.json())["purged_session_ids"] == ["sess-mid-read"]
+        assert db.get_session("sess-mid-read") is None
+
+
+@pytest.mark.asyncio
+async def test_pending_purges_scoped_by_operation_id_and_purge_id(isolated_env, monkeypatch):
+    """Pending rows from DELETE /api/sessions/other are NOT pulled in or cleared by an unrelated
+    POST /api/sessions/purge-by-tools, while retrying with the same purge_id DOES recover and
+    finish its own failed lineage."""
+    env = isolated_env
+    db = env.db
+    app = _build_app(env.adapter)
+
+    # 1. Trigger a failed DELETE /api/sessions/other-del so pending_session_purges holds delete:other-del
+    db.create_session("other-del", "api_server")
+    other_files = _seed_session_files(env.home, "other-del")
+
+    # 2. Create a Gmail lineage for purge_id="op-gmail-1"
+    db.create_session("gmail-op-root", "api_server")
+    db.append_message("gmail-op-root", role="tool", content="mail", tool_name="google_gmail_read")
+    db.end_session("gmail-op-root", "compression")
+    db.create_session("gmail-op-comp", "api_server", parent_session_id="gmail-op-root")
+    gmail_root_files = _seed_session_files(env.home, "gmail-op-root")
+    gmail_comp_files = _seed_session_files(env.home, "gmail-op-comp")
+
+    real_unlink = Path.unlink
+
+    def fail_both(self, *args, **kwargs):
+        if self.name in {"other-del.jsonl", "gmail-op-comp.jsonl"}:
+            raise OSError("simulated unlink error")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_both)
+    async with TestClient(TestServer(app)) as cli:
+        r_del = await cli.delete("/api/sessions/other-del", headers=env.headers)
+        assert r_del.status == 500
+        assert db.get_pending_session_purges(operation_id="delete:other-del") == ["other-del"]
+
+        r_p1 = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"], "purge_id": "op-gmail-1"},
+        )
+        assert r_p1.status == 500
+        assert db.get_pending_session_purges(operation_id="purge:op-gmail-1") == [
+            "gmail-op-comp",
+            "gmail-op-root",
+        ]
+
+        # Restore unlink and retry purge_id="op-gmail-1":
+        # MUST finish gmail-op-* WITHOUT touching or clearing delete:other-del!
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        r_p2 = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"], "purge_id": "op-gmail-1"},
+        )
+        assert r_p2.status == 200, await r_p2.text()
+        body2 = await r_p2.json()
+        assert body2 == {
+            "ok": True,
+            "purged_session_ids": ["gmail-op-comp", "gmail-op-root"],
+            "purged_session_count": 2,
+        }
+        assert not gmail_root_files["jsonl"].exists()
+        assert not gmail_comp_files["jsonl"].exists()
+        assert db.get_pending_session_purges(operation_id="purge:op-gmail-1") == []
+
+        # Unrelated DELETE pending row and leftover file are untouched until retried via DELETE!
+        assert db.get_pending_session_purges(operation_id="delete:other-del") == ["other-del"]
+        assert other_files["jsonl"].exists()
+
+        # Retrying DELETE /api/sessions/other-del now finishes cleaning it up
+        r_del2 = await cli.delete("/api/sessions/other-del", headers=env.headers)
+        assert r_del2.status == 200
+        assert not other_files["jsonl"].exists()
+        assert db.get_pending_session_purges() == []
+
+
+@pytest.mark.asyncio
+async def test_audit_only_request_with_empty_tools_and_session_ids(isolated_env):
+    """Audit-only call (session_ids=[], tool_names=[], audit_unattributed_tool_names=[...])
+    returns HTTP 200 with purged_session_count=0, preserves known_session_ids, and reports
+    unattributed sessions."""
+    env = isolated_env
+    db = env.db
+
+    db.create_session("b_only", "api_server")
+    db.append_message("b_only", role="tool", content="b mail", tool_name="google_gmail_read")
+    b_files = _seed_session_files(env.home, "b_only")
+
+    db.create_session("legacy_unattributed", "api_server")
+    db.append_message(
+        "legacy_unattributed", role="tool", content="legacy mail", tool_name="google_gmail_read"
+    )
+
+    app = _build_app(env.adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={
+                "session_ids": [],
+                "tool_names": [],
+                "audit_unattributed_tool_names": ["google_gmail_read"],
+                "known_session_ids": ["b_only"],
+            },
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+
+    assert body == {
+        "ok": True,
+        "purged_session_ids": [],
+        "purged_session_count": 0,
+        "unattributed_session_ids": ["legacy_unattributed"],
+    }
+    assert db.get_session("b_only") is not None
+    assert b_files["jsonl"].exists()
+    assert db.get_session("legacy_unattributed") is not None
