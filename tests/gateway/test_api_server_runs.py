@@ -858,7 +858,7 @@ class TestSteerRun:
             "accepted": True,
         }
         agent.steer.assert_called_once_with("tighten the ending")
-        assert adapter._run_statuses["run_123"]["last_event"] == "run.steered"
+        assert adapter._run_statuses["run_123"]["status"] == "running"
         event = queue.get_nowait()
         assert event["event"] == "run.steered"
         assert event["run_id"] == "run_123"
@@ -907,6 +907,27 @@ class TestSteerRun:
             status = await cli.get(f"/v1/runs/{run_id}")
             assert (await status.json())["status"] == "completed"
         agent.steer.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_steer_does_not_clear_approval_published_during_acceptance(self, adapter):
+        run_id = "run_123"
+        agent = MagicMock()
+        approval = {"id": "require-confirmation"}
+        adapter._active_run_agents[run_id] = agent
+        adapter._run_streams[run_id] = asyncio.Queue()
+        adapter._set_run_status(run_id, "running")
+        _claim_run(adapter, run_id)
+
+        def accept(_text):
+            adapter._set_run_status(run_id, "waiting_for_approval", approval=approval)
+            return True
+
+        agent.steer.side_effect = accept
+        async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+            response = await cli.post(f"/v1/runs/{run_id}/steer", json={"input": "next requirement"})
+            assert response.status == 200
+        assert adapter._run_statuses[run_id]["status"] == "waiting_for_approval"
+        assert adapter._run_statuses[run_id]["approval"] == approval
 
     @pytest.mark.asyncio
     async def test_steer_missing_input_returns_400(self, adapter):

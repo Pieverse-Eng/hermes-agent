@@ -2015,7 +2015,12 @@ async def _handle_steer_run(self, request: "web.Request", *, _api_server) -> "we
     if not accepted:
         return _json_error(
             _openai_error, f"Run did not accept steer text: {run_id}", code="steer_not_accepted", status=409)
-    _mark_run_event(self, run_id, "run.steered", accepted=True)
+    # Tool workers can publish an approval concurrently. Steering is input
+    # delivery and must not overwrite that state or clear its approval payload.
+    queue = self._run_streams.get(run_id)
+    if queue is not None:
+        with suppress(Exception):
+            queue.put_nowait(_run_event(run_id, "run.steered", accepted=True))
     return web.json_response({"object": "hermes.run.steer", "run_id": run_id, "accepted": True})
 
 
