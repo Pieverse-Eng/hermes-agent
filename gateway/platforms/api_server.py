@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # _resolve_request_profile result for a /p/<profile>/ prefix this gateway does not serve (-> 404);
 # distinct from None (no prefix / multiplexing off -> default profile).
@@ -4772,7 +4772,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         if not errors and not failed_files:
             try:
-                db.clear_pending_session_purges(all_ids)
+                db.clear_pending_session_purges(all_ids, operation_id=operation_id)
                 if pending_ids:
                     purged_ids.update(pending_ids)
             except WalCheckpointBusyError as exc:
@@ -4782,6 +4782,45 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 errors.append(f"pending_session_purges cleanup failed: {exc}")
 
         return sorted(purged_ids), errors, failed_files, wal_busy
+
+    async def _fence_and_drain_to_fixpoint(
+        self,
+        initial_ids: list[str],
+        initial_pending: set[str],
+        *,
+        recompute_fn: Callable[[set[str]], tuple[list[str], set[str]]],
+        abort: bool,
+        max_rounds: int = 5,
+    ) -> tuple[list[str], set[str], set[str], list[str]]:
+        """Iteratively fence -> drain -> recompute lineage while holding the fence until the
+        target set converges (no newly forked/compacted/delegate children appeared during drain).
+        Returns ``(converged_ids, pending_ids, fenced_ids, still_active_ids)``.
+        Caller MUST always release ``fenced_ids`` in a ``finally`` block."""
+        fenced: set[str] = set()
+        all_ids: set[str] = set(initial_ids)
+        pending_ids: set[str] = set(initial_pending)
+        try:
+            for _ in range(max(1, int(max_rounds))):
+                newly_fenced = self._fence_purging_sessions(all_ids - fenced)
+                fenced |= newly_fenced
+
+                still_active = await self._abort_active_runs_for_sessions(set(all_ids), abort=abort)
+                if still_active:
+                    return sorted(all_ids), pending_ids, fenced, still_active
+
+                rechecked_list, rechecked_pending = await asyncio.to_thread(recompute_fn, set(all_ids))
+                rechecked_set = set(rechecked_list)
+                pending_ids |= rechecked_pending
+                added = rechecked_set - all_ids
+                if not added:
+                    return sorted(all_ids), pending_ids, fenced, []
+                all_ids |= added
+
+            fenced |= self._fence_purging_sessions(all_ids - fenced)
+            return sorted(all_ids), pending_ids, fenced, sorted(all_ids)
+        except BaseException:
+            self._unfence_purging_sessions(fenced)
+            raise
 
     @_require_auth
     async def _handle_delete_session(self, request: "web.Request") -> "web.Response":
@@ -4796,14 +4835,18 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         def _resolve_delete_targets():
             existing = db.get_session(session_id)
-            pending = db.get_pending_session_purges(
-                root_session_id=session_id, operation_id=operation_id
-            )
+            pending = db.get_pending_session_purges(operation_id=operation_id)
             if existing is None and not pending:
                 return None, [], set()
             seeds = {session_id} | set(pending)
             lineage = db.expand_session_lineage(sorted(seeds))
             return existing, sorted(set(lineage) | set(pending)), set(pending)
+
+        def _recompute_delete_targets(current_ids: set[str]) -> tuple[list[str], set[str]]:
+            pending = set(db.get_pending_session_purges(operation_id=operation_id))
+            seeds = current_ids | {session_id} | pending
+            lineage = db.expand_session_lineage(sorted(seeds))
+            return sorted(set(lineage) | pending), pending
 
         try:
             existing, all_ids, pending_ids = await asyncio.to_thread(_resolve_delete_targets)
@@ -4821,9 +4864,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         profile = _api_request_profile.get()
         response_store = self._resolve_response_store_for_purge(home, profile)
 
-        fenced = self._fence_purging_sessions(all_ids)
+        fenced: set[str] = set()
         try:
-            still_active = await self._abort_active_runs_for_sessions(set(all_ids), abort=True)
+            all_ids, pending_ids, fenced, still_active = await self._fence_and_drain_to_fixpoint(
+                all_ids,
+                pending_ids,
+                recompute_fn=_recompute_delete_targets,
+                abort=True,
+            )
             if still_active:
                 return web.json_response(
                     {
@@ -4950,31 +4998,30 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         else:
             operation_id = ""
 
-        try:
-            def _find_targets() -> tuple[list[str], set[str]]:
-                matched = (
-                    set(db.find_sessions_by_tools(tool_names)) - effective_excludes
-                    if tool_names
-                    else set()
-                )
-                pending: set[str] = set()
-                if operation_id or session_ids:
-                    pending.update(
-                        db.get_pending_session_purges(
-                            operation_id=operation_id or None,
-                            session_ids=session_ids or None,
-                            exclude_session_ids=sorted(effective_excludes),
-                        )
+        def _compute_purge_targets(extra_seeds: set[str]) -> tuple[list[str], set[str]]:
+            matched = (
+                set(db.find_sessions_by_tools(tool_names)) - effective_excludes
+                if tool_names
+                else set()
+            )
+            pending: set[str] = set()
+            if operation_id:
+                pending.update(
+                    db.get_pending_session_purges(
+                        operation_id=operation_id,
+                        exclude_session_ids=sorted(effective_excludes),
                     )
-                seed_ids = explicit_set | matched | pending
-                if not seed_ids:
-                    return [], set()
-                expanded = set(db.expand_session_lineage(sorted(seed_ids))) | pending
-                if effective_excludes:
-                    expanded -= effective_excludes
-                return sorted(expanded), pending & expanded
+                )
+            seed_ids = extra_seeds | explicit_set | matched | pending
+            if not seed_ids:
+                return [], set()
+            expanded = set(db.expand_session_lineage(sorted(seed_ids))) | pending
+            if effective_excludes:
+                expanded -= effective_excludes
+            return sorted(expanded), pending & expanded
 
-            all_ids, pending_ids = await asyncio.to_thread(_find_targets)
+        try:
+            all_ids, pending_ids = await asyncio.to_thread(_compute_purge_targets, set())
         except (OSError, sqlite3.Error, RuntimeError) as exc:
             return web.json_response(
                 {"ok": False, "error": f"Failed to resolve purge targets: {exc}", "failed_files": []},
@@ -5005,12 +5052,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     )
             return web.json_response(response_payload)
 
-        fenced = self._fence_purging_sessions(all_ids)
+        fenced: set[str] = set()
         try:
-            # Always drain active writers/runs before deleting rows; abort_active_runs=False
-            # skips sending interrupt/cancel signals but still waits and fails closed (409) on timeout.
-            still_active = await self._abort_active_runs_for_sessions(
-                set(all_ids), abort=abort_active_runs
+            # Always fence -> drain -> recompute lineage to fixpoint so any in-flight /fork or
+            # compaction child created during drain is discovered, fenced, drained, and purged too.
+            all_ids, pending_ids, fenced, still_active = await self._fence_and_drain_to_fixpoint(
+                all_ids,
+                pending_ids,
+                recompute_fn=_compute_purge_targets,
+                abort=abort_active_runs,
             )
             if still_active:
                 return web.json_response(

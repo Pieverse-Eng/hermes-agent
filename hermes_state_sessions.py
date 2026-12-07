@@ -1801,87 +1801,42 @@ class SessionSessionsMixin:
     def get_pending_session_purges(
         self,
         *,
-        session_ids: Optional[Sequence[str]] = None,
-        root_session_id: Optional[str] = None,
         operation_id: Optional[str] = None,
         exclude_session_ids: Optional[Sequence[str]] = None,
     ) -> List[str]:
         """Return sorted pending purge session IDs from ``pending_session_purges``.
-        - Scoped by *operation_id*, *root_session_id*, and/or *session_ids* when any are
-          provided (never pulling unrelated operations' rows).
-        - When all three are ``None``, returns all pending rows minus *exclude_session_ids*."""
+        - When *operation_id* is given, queries STRICTLY ``WHERE operation_id = ?`` (never
+          crossing into other operations' pending batches).
+        - When *operation_id* is ``None``, returns all distinct pending session IDs minus
+          *exclude_session_ids*."""
         excluded = {
             sid.strip() for sid in (exclude_session_ids or ()) if isinstance(sid, str) and sid.strip()
         }
         with self._read_ctx() as conn:
             if not _table_exists(conn, "pending_session_purges"):
                 return []
-
-            if operation_id is None and root_session_id is None and session_ids is None:
-                rows = conn.execute("SELECT session_id FROM pending_session_purges").fetchall()
+            if operation_id is not None:
+                op_clean = str(operation_id).strip()
+                if not op_clean:
+                    return []
+                rows = conn.execute(
+                    "SELECT session_id FROM pending_session_purges WHERE operation_id = ?",
+                    (op_clean,),
+                ).fetchall()
                 return sorted({row["session_id"] for row in rows if row["session_id"]} - excluded)
 
-            found: Set[str] = set()
-            roots: Set[str] = set()
-            op_clean = str(operation_id).strip() if isinstance(operation_id, str) else ""
-            if op_clean:
-                for row in conn.execute(
-                    "SELECT session_id, root_session_id FROM pending_session_purges WHERE operation_id = ?",
-                    (op_clean,),
-                ).fetchall():
-                    if row["session_id"]:
-                        found.add(row["session_id"])
-                    if row["root_session_id"]:
-                        roots.add(row["root_session_id"])
+            rows = conn.execute("SELECT session_id FROM pending_session_purges").fetchall()
+            return sorted({row["session_id"] for row in rows if row["session_id"]} - excluded)
 
-            if root_session_id is not None:
-                anchor = str(root_session_id).strip()
-                if anchor:
-                    for row in conn.execute(
-                        "SELECT session_id, root_session_id FROM pending_session_purges "
-                        "WHERE session_id = ? OR root_session_id = ?",
-                        (anchor, anchor),
-                    ).fetchall():
-                        if row["session_id"]:
-                            found.add(row["session_id"])
-                        if row["root_session_id"]:
-                            roots.add(row["root_session_id"])
-
-            if session_ids is not None:
-                seeds = sorted({sid.strip() for sid in session_ids if isinstance(sid, str) and sid.strip()})
-                if seeds:
-                    for chunk in _id_chunks(seeds, max(1, _SQL_IN_CHUNK // 2)):
-                        ph = _session_ids_placeholders(chunk)
-                        for row in conn.execute(
-                            f"SELECT session_id, root_session_id FROM pending_session_purges "
-                            f"WHERE session_id IN ({ph}) OR root_session_id IN ({ph})",
-                            chunk + chunk,
-                        ).fetchall():
-                            if row["session_id"]:
-                                found.add(row["session_id"])
-                            if row["root_session_id"]:
-                                roots.add(row["root_session_id"])
-
-            # Expand to all sibling rows sharing matched root_session_ids (scoped to the matched
-            # operation/roots so a partial retry never misses a child from the same lineage).
-            if roots:
-                for chunk in _id_chunks(sorted(roots), max(1, _SQL_IN_CHUNK // 2)):
-                    ph = _session_ids_placeholders(chunk)
-                    for row in conn.execute(
-                        f"SELECT session_id FROM pending_session_purges "
-                        f"WHERE root_session_id IN ({ph}) OR session_id IN ({ph})",
-                        chunk + chunk,
-                    ).fetchall():
-                        if row["session_id"]:
-                            found.add(row["session_id"])
-
-            return sorted(found - excluded)
-
-    def clear_pending_session_purges(self, session_ids: Sequence[str]) -> int:
-        """Delete completed purge markers from ``pending_session_purges`` and truncate WAL."""
+    def clear_pending_session_purges(
+        self, session_ids: Sequence[str], *, operation_id: Optional[str] = None
+    ) -> int:
+        """Delete completed purge markers from ``pending_session_purges`` (scoped strictly by
+        *operation_id* when provided) and truncate WAL."""
         clean_ids = sorted({sid.strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()})
         if not clean_ids:
             return 0
+        op_filter = str(operation_id).strip() if operation_id is not None else None
 
         def _do(conn):
             if not _table_exists(conn, "pending_session_purges"):
@@ -1889,10 +1844,17 @@ class SessionSessionsMixin:
             deleted = 0
             for chunk in _id_chunks(clean_ids):
                 ph = _session_ids_placeholders(chunk)
-                deleted += conn.execute(
-                    f"DELETE FROM pending_session_purges WHERE session_id IN ({ph})",
-                    chunk,
-                ).rowcount
+                if op_filter is not None:
+                    deleted += conn.execute(
+                        f"DELETE FROM pending_session_purges "
+                        f"WHERE operation_id = ? AND session_id IN ({ph})",
+                        [op_filter, *chunk],
+                    ).rowcount
+                else:
+                    deleted += conn.execute(
+                        f"DELETE FROM pending_session_purges WHERE session_id IN ({ph})",
+                        chunk,
+                    ).rowcount
             return deleted
 
         count = self._execute_write(_do)
@@ -2045,7 +2007,7 @@ class SessionSessionsMixin:
         if strict_files and failed_files:
             raise SessionFileRemovalError(failed_files)
         if deleted and strict_files and clear_pending and removed_ids:
-            self.clear_pending_session_purges(removed_ids)
+            self.clear_pending_session_purges(removed_ids, operation_id=f"delete:{session_id}")
         return bool(deleted)
 
     def purge_sessions(
@@ -2115,7 +2077,7 @@ class SessionSessionsMixin:
         if wal_err is not None:
             raise wal_err
         if strict_files and clear_pending:
-            self.clear_pending_session_purges(target_ids)
+            self.clear_pending_session_purges(target_ids, operation_id=operation_id)
         return sorted(set(db_deleted_ids) | set(file_removed_ids))
 
     def delete_session_if_empty(self, session_id: str, sessions_dir: Optional[Path] = None) -> bool:

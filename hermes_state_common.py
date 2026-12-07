@@ -529,10 +529,11 @@ CREATE TABLE IF NOT EXISTS session_turn_leases (
 );
 
 CREATE TABLE IF NOT EXISTS pending_session_purges (
-    session_id TEXT PRIMARY KEY,
-    root_session_id TEXT,
     operation_id TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL
+    session_id TEXT NOT NULL,
+    root_session_id TEXT,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (operation_id, session_id)
 );
 
 CREATE TABLE IF NOT EXISTS async_delegations (

@@ -800,7 +800,7 @@ async def test_pending_session_purges_retry_convergence_for_delete_and_purge(iso
         # SQLite rows are gone, but pending_session_purges retains full lineage!
         for sid in del_lineage:
             assert db.get_session(sid) is None
-        assert db.get_pending_session_purges(root_session_id="ret-del-root") == del_lineage
+        assert db.get_pending_session_purges(operation_id="delete:ret-del-root") == del_lineage
 
         # Retry DELETE /api/sessions/ret-del-root after fixing unlink -> HTTP 200 (NOT 404!)
         monkeypatch.setattr(Path, "unlink", real_unlink)
@@ -813,7 +813,7 @@ async def test_pending_session_purges_retry_convergence_for_delete_and_purge(iso
         }
         assert not del_files["ret-del-comp"]["jsonl"].exists()
         assert env.response_store.get("resp_del_fork") is None
-        assert db.get_pending_session_purges(root_session_id="ret-del-root") == []
+        assert db.get_pending_session_purges(operation_id="delete:ret-del-root") == []
 
         # Third DELETE now returns 404 (absent from both sessions and pending_session_purges)
         third = await cli.delete("/api/sessions/ret-del-root", headers=env.headers)
@@ -1278,3 +1278,164 @@ async def test_audit_only_request_with_empty_tools_and_session_ids(isolated_env)
     assert db.get_session("b_only") is not None
     assert b_files["jsonl"].exists()
     assert db.get_session("legacy_unattributed") is not None
+
+
+@pytest.mark.asyncio
+async def test_fixpoint_recheck_purges_child_forked_during_drain_window(isolated_env, monkeypatch):
+    """An already-admitted /fork creating a new child session during the drain window BEFORE
+    releasing its writer reservation MUST be discovered, fenced, drained, and purged by the
+    fixpoint lineage re-check."""
+    import threading
+    from gateway.platforms.api_server import active_session_writer_ids
+
+    env = isolated_env
+    db = env.db
+    adapter = env.adapter
+
+    db.create_session("fork-race-parent", "api_server")
+    db.append_message(
+        "fork-race-parent", role="tool", content="secret gmail", tool_name="google_gmail_read"
+    )
+    parent_files = _seed_session_files(env.home, "fork-race-parent")
+
+    fork_started = threading.Event()
+    allow_fork_finish = threading.Event()
+    orig_create_session = db.create_session
+
+    def paused_fork_create(session_id, *args, **kwargs):
+        if session_id == "fork-race-child":
+            fork_started.set()
+            allow_fork_finish.wait(timeout=5.0)
+        return orig_create_session(session_id, *args, **kwargs)
+
+    monkeypatch.setattr(db, "create_session", paused_fork_create)
+
+    app = _build_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        # 1. Start /fork BEFORE purge begins (acquires writer reservation on fork-race-parent)
+        fork_task = asyncio.create_task(
+            cli.post(
+                "/api/sessions/fork-race-parent/fork",
+                headers=env.headers,
+                json={"id": "fork-race-child"},
+            )
+        )
+        for _ in range(100):
+            if fork_started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert fork_started.is_set()
+        assert active_session_writer_ids({"fork-race-parent"}) == {"fork-race-parent"}
+
+        # 2. Start purge while /fork is mid-flight; initial lineage ONLY knows fork-race-parent
+        purge_task = asyncio.create_task(
+            cli.post(
+                "/api/sessions/purge-by-tools",
+                headers=env.headers,
+                json={"tool_names": ["google_gmail_read"]},
+            )
+        )
+        # Wait until purge has fenced fork-race-parent and is waiting on its writer reservation
+        for _ in range(100):
+            if "fork-race-parent" in adapter._purging_sessions:
+                break
+            await asyncio.sleep(0.01)
+        assert "fork-race-parent" in adapter._purging_sessions
+
+        # 3. Let /fork create fork-race-child (copying parent's messages) and finish
+        allow_fork_finish.set()
+        fork_resp = await fork_task
+        assert fork_resp.status == 201
+
+        # 4. Purge fixpoint re-check MUST discover, fence, drain, and purge BOTH parent AND child!
+        purge_resp = await purge_task
+        assert purge_resp.status == 200, await purge_resp.text()
+        body = await purge_resp.json()
+
+    assert body == {
+        "ok": True,
+        "purged_session_ids": ["fork-race-child", "fork-race-parent"],
+        "purged_session_count": 2,
+    }
+    assert db.get_session("fork-race-parent") is None
+    assert db.get_session("fork-race-child") is None
+    assert not parent_files["jsonl"].exists()
+    assert db.get_pending_session_purges() == []
+
+
+@pytest.mark.asyncio
+async def test_strict_operation_id_pending_recovery_never_crosses_operations(isolated_env, monkeypatch):
+    """Operation A failing with pending rows (op_A, s1) and (op_A, s2):
+    a new operation B passing [s1] with purge_id='op_B' (or DELETE /api/sessions/s1) MUST NOT
+    pull in or clear (op_A, s2), while retrying purge_id='op_A' recovers and finishes both."""
+    env = isolated_env
+    db = env.db
+    app = _build_app(env.adapter)
+
+    db.create_session("cross-s1", "api_server")
+    db.append_message("cross-s1", role="tool", content="mail 1", tool_name="google_gmail_read")
+    db.create_session("cross-s2", "api_server")
+    db.append_message("cross-s2", role="tool", content="mail 2", tool_name="google_gmail_read")
+    s1_files = _seed_session_files(env.home, "cross-s1")
+    s2_files = _seed_session_files(env.home, "cross-s2")
+
+    real_unlink = Path.unlink
+
+    def fail_both_jsonl(self, *args, **kwargs):
+        if self.name in {"cross-s1.jsonl", "cross-s2.jsonl"}:
+            raise OSError("simulated unlink error")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_both_jsonl)
+    async with TestClient(TestServer(app)) as cli:
+        # 1. Operation A fails -> pending_session_purges has (purge:op_A, cross-s1) and (purge:op_A, cross-s2)
+        resp_a1 = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"], "purge_id": "op_A"},
+        )
+        assert resp_a1.status == 500
+        assert db.get_pending_session_purges(operation_id="purge:op_A") == ["cross-s1", "cross-s2"]
+
+        # 2. Restore unlink and run unrelated operation B passing session_ids=["cross-s1"] with purge_id="op_B"
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+        resp_b = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": [], "session_ids": ["cross-s1"], "purge_id": "op_B"},
+        )
+        assert resp_b.status == 200, await resp_b.text()
+        body_b = await resp_b.json()
+        # Operation B ONLY touched cross-s1 — did NOT pull in or delete cross-s2!
+        assert body_b == {
+            "ok": True,
+            "purged_session_ids": ["cross-s1"],
+            "purged_session_count": 1,
+        }
+        assert not s1_files["jsonl"].exists()
+        assert s2_files["jsonl"].exists()
+        # Operation A's pending batch is STILL intact (composite PK + operation_id-scoped clear!)
+        assert db.get_pending_session_purges(operation_id="purge:op_A") == ["cross-s1", "cross-s2"]
+
+        # Also verify DELETE /api/sessions/cross-s1 does NOT pull in (purge:op_A, cross-s2)
+        resp_del = await cli.delete("/api/sessions/cross-s1", headers=env.headers)
+        assert resp_del.status == 404
+        assert s2_files["jsonl"].exists()
+        assert db.get_pending_session_purges(operation_id="purge:op_A") == ["cross-s1", "cross-s2"]
+
+        # 3. Retrying purge_id="op_A" recovers and finishes both cross-s1 and cross-s2!
+        resp_a2 = await cli.post(
+            "/api/sessions/purge-by-tools",
+            headers=env.headers,
+            json={"tool_names": ["google_gmail_read"], "purge_id": "op_A"},
+        )
+        assert resp_a2.status == 200, await resp_a2.text()
+        body_a2 = await resp_a2.json()
+        assert body_a2 == {
+            "ok": True,
+            "purged_session_ids": ["cross-s1", "cross-s2"],
+            "purged_session_count": 2,
+        }
+        assert not s2_files["jsonl"].exists()
+        assert db.get_pending_session_purges(operation_id="purge:op_A") == []
+        assert db.get_pending_session_purges() == []
