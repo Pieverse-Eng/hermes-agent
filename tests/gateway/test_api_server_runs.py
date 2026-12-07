@@ -888,6 +888,27 @@ class TestSteerRun:
         assert payload["error"]["code"] == "run_not_accepting_steer"
 
     @pytest.mark.asyncio
+    async def test_steer_refuses_run_finished_while_reading_body(self, adapter):
+        run_id = "run_123"
+        agent = MagicMock()
+        adapter._active_run_agents[run_id] = agent
+        adapter._set_run_status(run_id, "running")
+        _claim_run(adapter, run_id)
+        read_body = adapter._read_json_body
+
+        async def finish_before_body(request):
+            adapter._set_run_status(run_id, "completed", output="done")
+            return await read_body(request)
+
+        async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+            with patch.object(adapter, "_read_json_body", side_effect=finish_before_body):
+                resp = await cli.post(f"/v1/runs/{run_id}/steer", json={"input": "late update"})
+                assert resp.status == 409
+            status = await cli.get(f"/v1/runs/{run_id}")
+            assert (await status.json())["status"] == "completed"
+        agent.steer.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_steer_missing_input_returns_400(self, adapter):
         app = _create_runs_app(adapter)
         agent = MagicMock()
@@ -984,6 +1005,41 @@ class TestSteerRun:
 
         assert adapter._run_statuses[run_id]["status"] == "completed"
         assert adapter._run_statuses[run_id]["pending_steer"] == "tighten the ending"
+
+    @pytest.mark.asyncio
+    async def test_steer_after_worker_final_drain_survives_completion(self, adapter):
+        finishing = threading.Event()
+        can_return = threading.Event()
+        inbox = []
+        agent = MagicMock()
+        agent.session_prompt_tokens = agent.session_completion_tokens = agent.session_total_tokens = 0
+        agent.steer.side_effect = lambda text: not inbox.append(text)
+        agent._drain_pending_steer.side_effect = lambda: inbox.pop(0) if inbox else None
+
+        def after_worker_drain(*args, **kwargs):
+            finishing.set()
+            assert can_return.wait(timeout=5)
+            return {"final_response": "done", "pending_steer": "first update"}
+
+        agent.run_conversation.side_effect = after_worker_drain
+        async with TestClient(TestServer(_create_runs_app(adapter))) as cli:
+            with patch.object(adapter, "_create_agent", return_value=agent):
+                start = await cli.post("/v1/runs", json={"input": "hello"})
+                run_id = (await start.json())["run_id"]
+                try:
+                    assert await asyncio.to_thread(finishing.wait, 5)
+                    response = await cli.post(f"/v1/runs/{run_id}/steer", json={"input": "last update"})
+                    assert response.status == 200
+                finally:
+                    can_return.set()
+                for _ in range(40):
+                    status = await cli.get(f"/v1/runs/{run_id}")
+                    payload = await status.json()
+                    if payload["status"] == "completed":
+                        break
+                    await asyncio.sleep(0.05)
+        assert payload["status"] == "completed"
+        assert payload["pending_steer"] == "first update\nlast update"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
