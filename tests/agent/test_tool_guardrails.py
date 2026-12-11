@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from agent.tool_guardrails import (
     ToolCallGuardrailConfig,
     ToolCallGuardrailController,
@@ -402,9 +404,9 @@ def test_a_real_tool_error_is_still_a_failure():
     assert classify_tool_failure("read_file", '{"error": "x", "guardrail_refusal": "yes"}')[0] is True
 
 
-def test_invalid_draft_is_dispatched_only_once_until_arguments_or_turn_change():
+@pytest.mark.parametrize("name", ["pawpilot_paper_trade_prepare", "pawpilot_paper_action_prepare"])
+def test_invalid_draft_is_dispatched_only_once_until_arguments_or_turn_change(name):
     controller = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
-    name = "pawpilot_paper_trade_prepare"
     args = {"target": {"mode": "paper", "venue": "hyperliquid"}}
     receipt = {"status": "blocked", "reason": "INVALID_REQUEST", "retrySameInput": False,
                "fields": [{"path": "intent", "message": "Required"}]}
@@ -443,13 +445,12 @@ def test_missing_draft_mode_requires_corrected_mode_or_a_real_clarify_answer():
     assert guard.before_call(name, args).allows_execution
 
 
-def test_deferred_preview_schema_refusal_reports_once_then_stops_without_dispatch(monkeypatch):
+@pytest.mark.parametrize("name", ["pawpilot_paper_trade_prepare", "pawpilot_paper_action_prepare"])
+def test_deferred_preview_schema_refusal_reports_once_then_stops_without_dispatch(name, monkeypatch):
     from types import SimpleNamespace
-    import pytest
     from agent import tool_executor as executor
     from tools import tool_search
 
-    name = "pawpilot_paper_trade_prepare"
     guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
     agent = SimpleNamespace(_tool_guardrails=guard, _guardrail_block_result=lambda d: json.dumps(d.to_metadata()))
     monkeypatch.setattr(tool_search, "is_deferrable_tool_name", lambda tool, *_: tool == name)
@@ -474,24 +475,22 @@ def test_deferred_preview_schema_refusal_reports_once_then_stops_without_dispatc
     assert request("ETH")["code"] == "rejected_preview_replay"
 
 
-def test_repairing_different_missing_order_fields_can_reach_the_preview():
-    from jsonschema import Draft7Validator
-    from jsonschema.exceptions import best_match
+@pytest.mark.parametrize("name", ["pawpilot_paper_trade_prepare", "pawpilot_paper_action_prepare"])
+def test_repairing_different_missing_order_fields_can_reach_the_preview(name, monkeypatch):
+    from tools.registry import registry
     from agent.tool_executor import _DraftSchemaRefusal
-    from tools.tool_search_validation import _validation_path
+    from tools.tool_search_validation import validate_deferred_call_args
 
     schema = {"properties": {"intent": {"required": ["side", "type", "sizing"]}}}
     guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
     args = {"target": {"mode": "paper"}, "intent": {}}
-    name = "pawpilot_paper_trade_prepare"
+    monkeypatch.setattr(registry, "get_schema", lambda _: {"parameters": schema})
     for key, value in [("side", "buy"), ("type", "market"), ("sizing", {"amount": "1"})]:
         assert guard.before_call(name, args).allows_execution
-        error = best_match(Draft7Validator(schema).iter_errors(args))
-        path = _validation_path(error, include_missing_key=True)
-        refusal = _DraftSchemaRefusal(json.dumps({"path": path, "error": error.message}))
+        refusal = _DraftSchemaRefusal(validate_deferred_call_args(name, args))
         receipt = refusal.receipt(args)
         assert receipt["fields"][0]["path"] == f"intent.{key}"
         assert guard.after_call(name, args, json.dumps(receipt)).allows_execution
         args["intent"][key] = value
-    assert Draft7Validator(schema).is_valid(args)
+    assert validate_deferred_call_args(name, args) is None
     assert guard.before_call(name, args).allows_execution

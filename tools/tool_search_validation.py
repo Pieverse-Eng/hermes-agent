@@ -130,7 +130,8 @@ def validate_deferred_call_args(name: str, args: Dict[str, Any]) -> Optional[str
         validation_error = best_match(validator_cls(validation_schema).iter_errors(candidate_args))
         if validation_error is None:
             return None
-        path = _validation_path(validation_error, include_missing_key=name == "pawpilot_paper_trade_prepare")
+        from agent.tool_guardrails import PAWPILOT_DRAFT_TOOLS
+        path = _validation_path(validation_error, include_missing_key=name in PAWPILOT_DRAFT_TOOLS)
         constraint = str(getattr(validation_error, "validator", None) or "schema")
         detail = re.sub(r"\s+", " ", str(validation_error.message)).strip()
         if len(detail) > 600:
