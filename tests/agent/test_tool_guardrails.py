@@ -419,6 +419,7 @@ def test_invalid_draft_is_dispatched_only_once_until_arguments_or_turn_change():
                                                   "status": "needs_input"}))
     assert controller.before_call(name, args).allows_execution
 
+    controller.reset_for_turn()
     receipt.update(status="needs_input", reason="DRAFT_INTENT_INVALID")
     # Changing irrelevant target fields cannot keep the same missing intent alive.
     for index in range(3):
@@ -426,3 +427,19 @@ def test_invalid_draft_is_dispatched_only_once_until_arguments_or_turn_change():
         assert controller.before_call(name, varied).allows_execution
         decision = controller.after_call(name, varied, json.dumps(receipt), failed=False)
         assert decision.should_halt == (index == 2)
+
+def test_missing_draft_mode_requires_corrected_mode_or_a_real_clarify_answer():
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    name = "pawpilot_paper_trade_prepare"
+    args = {"target": {"symbol": "ETH/USDC"}, "intent": {"side": "buy"}}
+    receipt = {"status": "needs_input", "reason": "TRADING_MODE_REQUIRED", "retrySameInput": False}
+    guard.after_call(name, args, json.dumps(receipt))
+    assert not guard.before_call(name, {**args, "intent": {"type": "market"}}).allows_execution
+    assert guard.before_call(name, {**args, "target": {"mode": "paper"}}).allows_execution
+    from tools.clarify_tool import TIMEOUT_RESPONSE
+    guard.after_call("clarify", {}, json.dumps({"user_response": TIMEOUT_RESPONSE}))
+    assert not guard.before_call(name, args).allows_execution
+    guard.after_call("clarify", {}, '{"timed_out":true}')
+    assert not guard.before_call(name, args).allows_execution
+    guard.after_call("clarify", {}, '{"responses":[{"user_response":"Paper 模拟盘"}]}')
+    assert guard.before_call(name, args).allows_execution

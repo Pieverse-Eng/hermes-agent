@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Mapping
 
 from utils import safe_json_loads
+from tools.clarify_tool import TIMEOUT_RESPONSE
 from agent.tool_result_classification import file_mutation_result_landed, is_guardrail_refusal
 
 
@@ -328,6 +329,7 @@ class ToolCallGuardrailController:
 
     def reset_for_turn(self) -> None:
         self._rejected_previews: dict[ToolCallSignature, str] = {}
+        self._draft_missing_mode = False
         self._last_draft_fields: tuple[str, ...] | None = None
         self._same_draft_fields_count = 0
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
@@ -377,6 +379,12 @@ class ToolCallGuardrailController:
         signature = ToolCallSignature.from_call(tool_name, args)
         allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
+        if tool_name == "pawpilot_paper_trade_prepare" and self._draft_missing_mode and "action" not in args:
+            target = args.get("target")
+            if not isinstance(target, Mapping) or target.get("mode") not in ("paper", "live"):
+                return self._decide("block", "rejected_preview_replay", tool_name, 1, signature,
+                                    message="I couldn't prepare the review card because the draft still lacks its trading mode.")
+
         if signature in self._rejected_previews:
             return self._decide("block", "rejected_preview_replay", tool_name, 1, signature,
                                 message=self._rejected_previews[signature])
@@ -400,10 +408,23 @@ class ToolCallGuardrailController:
     ) -> ToolGuardrailDecision:
         args = _coerce_args(args)
         signature = ToolCallSignature.from_call(tool_name, args)
+        if tool_name == "clarify" and self._draft_missing_mode:
+            answer = result if isinstance(result, dict) else safe_json_loads(result or "")
+            if isinstance(answer, dict) and not answer.get("error") and not answer.get("timed_out"):
+                rows = answer.get("responses")
+                replies = rows if isinstance(rows, list) else [answer]
+                if any(isinstance(row, dict) and row.get("user_response")
+                       and row["user_response"] != TIMEOUT_RESPONSE for row in replies):
+                    # The host checks the authenticated choice before issuing any card.
+                    self._draft_missing_mode = False
         if tool_name == "pawpilot_paper_trade_prepare":
             # Argument validation is deterministic. A changed argument gets a new
             # attempt, but varying unrelated arguments cannot keep one error alive.
-            paths = _rejected_draft_fields(result)
+            receipt = result if isinstance(result, dict) else safe_json_loads(result or "")
+            if (isinstance(receipt, dict) and receipt.get("status") == "needs_input"
+                    and receipt.get("reason") == "TRADING_MODE_REQUIRED" and receipt.get("retrySameInput") is False):
+                self._draft_missing_mode = True
+            paths = _rejected_draft_fields(receipt)
             if paths is None or paths != self._last_draft_fields:
                 self._same_draft_fields_count = 0
             self._last_draft_fields = paths
