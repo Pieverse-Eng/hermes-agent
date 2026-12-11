@@ -54,10 +54,18 @@ def _schema_has_external_ref(node: Any) -> bool:
         if key not in _SCHEMA_LITERAL_KEYS)
 
 
-def _validation_path(error: Any) -> str:
+def _validation_path(error: Any, *, include_missing_key: bool = False) -> str:
     """Format a jsonschema error path as a compact argument path."""
     path = "arguments"
-    for part in getattr(error, "absolute_path", ()):
+    parts = list(error.absolute_path)
+    if include_missing_key and error.validator == "required" and isinstance(error.instance, dict):
+        # jsonschema locates missing keys at their parent. Report the absent
+        # key itself so a corrected field and a new error have distinct paths.
+        missing = next((key for key in error.validator_value if key not in error.instance
+                        and error.message == f"{key!r} is a required property"), None)
+        if missing is not None:
+            parts.append(missing)
+    for part in parts:
         if isinstance(part, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part):
             path += f".{part}"
         else:
@@ -122,7 +130,7 @@ def validate_deferred_call_args(name: str, args: Dict[str, Any]) -> Optional[str
         validation_error = best_match(validator_cls(validation_schema).iter_errors(candidate_args))
         if validation_error is None:
             return None
-        path = _validation_path(validation_error)
+        path = _validation_path(validation_error, include_missing_key=name == "pawpilot_paper_trade_prepare")
         constraint = str(getattr(validation_error, "validator", None) or "schema")
         detail = re.sub(r"\s+", " ", str(validation_error.message)).strip()
         if len(detail) > 600:

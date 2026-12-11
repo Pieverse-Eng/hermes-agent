@@ -405,6 +405,21 @@ def _canonical_tool_name(function_name: str) -> str:
     return _lta.get(function_name, function_name)
 
 
+class _DraftSchemaRefusal(str):
+    def receipt(self, args):
+        probe = json.loads(self)
+        message = probe["error"]
+        target = args.get("target")
+        missing_mode = not isinstance(target, dict) or not target.get("mode")
+        path = "target.mode" if missing_mode else probe.get("path", "arguments").removeprefix("arguments.")
+        if missing_mode:
+            message = ("Set target.mode from the owner's stated order mode. If unclear, use native clarify "
+                       "with Paper 模拟盘 and Live 实盘, then send the complete order.")
+        return {"status": "needs_input" if missing_mode else "blocked",
+                "reason": "TRADING_MODE_REQUIRED" if missing_mode else "INVALID_REQUEST",
+                "fields": [{"path": path, "message": message}], "error": message, "retrySameInput": False}
+
+
 def _unwrap_tool_search_call(
     agent, function_name: str, function_args: dict, *, flatten_probe: bool = False
 ) -> tuple[str, dict, Optional[str]]:
@@ -439,6 +454,10 @@ def _unwrap_tool_search_call(
         scope_block = _ts.validate_deferred_call_args(underlying, underlying_args)
         if scope_block is None:
             return underlying, underlying_args, None
+        if underlying == "pawpilot_paper_trade_prepare":
+            # Keep the deferred validation refusal local. Carry its concrete tool and
+            # argument path into the same per-turn replay guard as direct calls.
+            return underlying, underlying_args, _DraftSchemaRefusal(scope_block)
         if flatten_probe:
             probe = json.loads(scope_block)
             scope_block = (
@@ -749,7 +768,17 @@ def _dispatch_authorized_once(
             block_error_type = _PRUNED_TOOL_ARGUMENTS_ERROR
 
     guardrail_decision = None
-    if block_body is None:
+    if isinstance(scope_block, _DraftSchemaRefusal):
+        guard = agent._tool_guardrails
+        guardrail_decision = guard.before_call(ref.name, ref.args)
+        if guardrail_decision.allows_execution:
+            block_body = scope_block.receipt(ref.args)
+            guardrail_decision = guard.after_call(ref.name, ref.args, json.dumps(block_body), failed=False)
+        if guardrail_decision.allows_execution:
+            guardrail_decision = None
+        else:
+            block_body = None
+    elif block_body is None:
         guardrail_decision = agent._tool_guardrails.before_call(ref.name, ref.args)
         if guardrail_decision.allows_execution:
             guardrail_decision = None
