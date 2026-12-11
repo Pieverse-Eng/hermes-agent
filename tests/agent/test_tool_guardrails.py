@@ -415,11 +415,6 @@ def test_invalid_draft_is_dispatched_only_once_until_arguments_or_turn_change():
     assert "intent" in replay.message
     controller.reset_for_turn()
     assert controller.before_call(name, args).allows_execution
-    controller.after_call(name, args, json.dumps({**receipt, "reason": "TRADING_MODE_REQUIRED",
-                                                  "status": "needs_input"}))
-    assert controller.before_call(name, args).allows_execution
-
-    controller.reset_for_turn()
     receipt.update(status="needs_input", reason="DRAFT_INTENT_INVALID")
     # Changing irrelevant target fields cannot keep the same missing intent alive.
     for index in range(3):
@@ -437,9 +432,43 @@ def test_missing_draft_mode_requires_corrected_mode_or_a_real_clarify_answer():
     assert not guard.before_call(name, {**args, "intent": {"type": "market"}}).allows_execution
     assert guard.before_call(name, {**args, "target": {"mode": "paper"}}).allows_execution
     from tools.clarify_tool import TIMEOUT_RESPONSE
+    explicit = {"target": {"mode": "paper"}, "action": {"kind": "transfer"}}
+    guard.after_call(name, explicit, json.dumps(receipt))
+    assert not guard.before_call(name, explicit).allows_execution
     guard.after_call("clarify", {}, json.dumps({"user_response": TIMEOUT_RESPONSE}))
     assert not guard.before_call(name, args).allows_execution
     guard.after_call("clarify", {}, '{"timed_out":true}')
     assert not guard.before_call(name, args).allows_execution
     guard.after_call("clarify", {}, '{"responses":[{"user_response":"Paper 模拟盘"}]}')
     assert guard.before_call(name, args).allows_execution
+
+
+def test_deferred_preview_schema_refusal_reports_once_then_stops_without_dispatch(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    from agent import tool_executor as executor
+    from tools import tool_search
+
+    name = "pawpilot_paper_trade_prepare"
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    agent = SimpleNamespace(_tool_guardrails=guard, _guardrail_block_result=lambda d: json.dumps(d.to_metadata()))
+    monkeypatch.setattr(tool_search, "is_deferrable_tool_name", lambda tool, *_: tool == name)
+    monkeypatch.setattr(executor, "_tool_search_scoped_names", lambda _: {name})
+    monkeypatch.setattr(tool_search, "validate_deferred_call_args", lambda *_: json.dumps({
+        "error": "required property mode", "path": "arguments.target", "parameters": {"type": "object"},
+    }))
+    def request(symbol):
+        name_out, args, block = executor._unwrap_tool_search_call(
+            agent, "tool_call", {"name": name, "arguments": {"target": {"symbol": symbol}}})
+        assert name_out == name
+        state = executor._ManagedToolResult(None, args, [], False, False)
+        result = executor._dispatch_authorized_once(
+            agent, state, executor._ToolCallRef(name_out, args, "test", "call-1", []),
+            execute=lambda _: pytest.fail("invalid preview was dispatched"),
+            scope_block=block, display_index=None, begin_execution=None, authorization_gate=None,
+            emit_blocked_result=lambda *args, **kw: None)
+        assert state.blocked
+        return json.loads(result)
+
+    assert request("ETH/USDC")["fields"][0]["path"] == "target.mode"
+    assert request("ETH")["code"] == "rejected_preview_replay"
