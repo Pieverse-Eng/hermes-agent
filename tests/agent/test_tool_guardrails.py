@@ -472,3 +472,26 @@ def test_deferred_preview_schema_refusal_reports_once_then_stops_without_dispatc
 
     assert request("ETH/USDC")["fields"][0]["path"] == "target.mode"
     assert request("ETH")["code"] == "rejected_preview_replay"
+
+
+def test_repairing_different_missing_order_fields_can_reach_the_preview():
+    from jsonschema import Draft7Validator
+    from jsonschema.exceptions import best_match
+    from agent.tool_executor import _DraftSchemaRefusal
+    from tools.tool_search_validation import _validation_path
+
+    schema = {"properties": {"intent": {"required": ["side", "type", "sizing"]}}}
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    args = {"target": {"mode": "paper"}, "intent": {}}
+    name = "pawpilot_paper_trade_prepare"
+    for key, value in [("side", "buy"), ("type", "market"), ("sizing", {"amount": "1"})]:
+        assert guard.before_call(name, args).allows_execution
+        error = best_match(Draft7Validator(schema).iter_errors(args))
+        path = _validation_path(error, include_missing_key=True)
+        refusal = _DraftSchemaRefusal(json.dumps({"path": path, "error": error.message}))
+        receipt = refusal.receipt(args)
+        assert receipt["fields"][0]["path"] == f"intent.{key}"
+        assert guard.after_call(name, args, json.dumps(receipt)).allows_execution
+        args["intent"][key] = value
+    assert Draft7Validator(schema).is_valid(args)
+    assert guard.before_call(name, args).allows_execution
