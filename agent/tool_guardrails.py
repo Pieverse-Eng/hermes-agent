@@ -310,6 +310,7 @@ class ToolCallGuardrailController:
         self.reset_for_turn()
 
     def reset_for_turn(self) -> None:
+        self._rejected_previews: dict[ToolCallSignature, str] = {}
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         self._same_tool_failure_counts: dict[str, int] = {}
         # signature -> a mutating call succeeded since its last failure
@@ -357,6 +358,10 @@ class ToolCallGuardrailController:
         signature = ToolCallSignature.from_call(tool_name, args)
         allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
+        if signature in self._rejected_previews:
+            return self._decide("block", "rejected_preview_replay", tool_name, 1, signature,
+                                message=self._rejected_previews[signature])
+
         # Loop caps apply regardless of hard_stop_enabled (which only governs the detector).
         cap_block = self._check_loop_cap(tool_name, args, signature)
         if cap_block is not None or not self.config.hard_stop_enabled:
@@ -376,6 +381,17 @@ class ToolCallGuardrailController:
     ) -> ToolGuardrailDecision:
         args = _coerce_args(args)
         signature = ToolCallSignature.from_call(tool_name, args)
+        if tool_name == "pawpilot_paper_trade_prepare":
+            receipt = result if isinstance(result, dict) else safe_json_loads(result or "")
+            if (isinstance(receipt, dict) and receipt.get("status") == "blocked"
+                    and receipt.get("reason") == "INVALID_REQUEST" and receipt.get("retrySameInput") is False):
+                # Only deterministic argument validation survives intervening calls. Mode
+                # selection, unavailable quotes and other changing state may be retried.
+                fields = receipt.get("fields")
+                paths = [f["path"] for f in fields if isinstance(f, dict) and isinstance(f.get("path"), str)
+                         and f["path"] and all(s.isidentifier() for s in f["path"].split("."))] if isinstance(fields, list) else []
+                detail = ", ".join(paths[:8]) or "the draft arguments"
+                self._rejected_previews[signature] = f"The draft service rejected {detail}. I stopped the duplicate request before sending it."
         if failed is None:
             failed, _ = classify_tool_failure(tool_name, result)
         warnings = self.config.warnings_enabled
