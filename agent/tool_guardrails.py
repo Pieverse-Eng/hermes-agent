@@ -303,6 +303,9 @@ _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
 }
 
 
+PAWPILOT_DRAFT_TOOLS = frozenset({"pawpilot_paper_trade_prepare", "pawpilot_paper_action_prepare"})
+
+
 def _rejected_draft_fields(result: Any) -> tuple[str, ...] | None:
     receipt = result if isinstance(result, dict) else safe_json_loads(result or "")
     if not isinstance(receipt, dict) or receipt.get("retrySameInput") is not False:
@@ -379,7 +382,7 @@ class ToolCallGuardrailController:
         signature = ToolCallSignature.from_call(tool_name, args)
         allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
-        if tool_name == "pawpilot_paper_trade_prepare" and self._rejected_draft_modes:
+        if tool_name in PAWPILOT_DRAFT_TOOLS and self._rejected_draft_modes:
             target = args.get("target")
             mode = target.get("mode") if isinstance(target, Mapping) else None
             if (mode if isinstance(mode, str) else None) in self._rejected_draft_modes:
@@ -418,7 +421,7 @@ class ToolCallGuardrailController:
                        and row["user_response"] != TIMEOUT_RESPONSE for row in replies):
                     # The host checks the authenticated choice before issuing any card.
                     self._rejected_draft_modes.clear()
-        if tool_name == "pawpilot_paper_trade_prepare":
+        if tool_name in PAWPILOT_DRAFT_TOOLS:
             # Argument validation is deterministic. A changed argument gets a new
             # attempt, but varying unrelated arguments cannot keep one error alive.
             receipt = result if isinstance(result, dict) else safe_json_loads(result or "")

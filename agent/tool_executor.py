@@ -454,7 +454,8 @@ def _unwrap_tool_search_call(
         scope_block = _ts.validate_deferred_call_args(underlying, underlying_args)
         if scope_block is None:
             return underlying, underlying_args, None
-        if underlying == "pawpilot_paper_trade_prepare":
+        from agent.tool_guardrails import PAWPILOT_DRAFT_TOOLS
+        if underlying in PAWPILOT_DRAFT_TOOLS:
             # Keep the deferred validation refusal local. Carry its concrete tool and
             # argument path into the same per-turn replay guard as direct calls.
             return underlying, underlying_args, _DraftSchemaRefusal(scope_block)
