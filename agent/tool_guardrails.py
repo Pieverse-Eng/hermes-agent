@@ -304,8 +304,11 @@ _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
 
 def _rejected_draft_fields(result: Any) -> tuple[str, ...] | None:
     receipt = result if isinstance(result, dict) else safe_json_loads(result or "")
-    if (not isinstance(receipt, dict) or receipt.get("status") != "blocked"
-            or receipt.get("reason") != "INVALID_REQUEST" or receipt.get("retrySameInput") is not False):
+    if not isinstance(receipt, dict) or receipt.get("retrySameInput") is not False:
+        return None
+    if (receipt.get("status"), receipt.get("reason")) not in {
+        ("blocked", "INVALID_REQUEST"), ("needs_input", "DRAFT_INTENT_INVALID"),
+    }:
         return None
     paths: set[str] = set()
     fields = receipt.get("fields")

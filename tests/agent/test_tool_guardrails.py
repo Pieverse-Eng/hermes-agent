@@ -419,6 +419,7 @@ def test_invalid_draft_is_dispatched_only_once_until_arguments_or_turn_change():
                                                   "status": "needs_input"}))
     assert controller.before_call(name, args).allows_execution
 
+    receipt.update(status="needs_input", reason="DRAFT_INTENT_INVALID")
     # Changing irrelevant target fields cannot keep the same missing intent alive.
     for index in range(3):
         varied = {"target": {"accountRef": str(index)}}
