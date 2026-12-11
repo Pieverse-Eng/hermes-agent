@@ -418,3 +418,10 @@ def test_invalid_draft_is_dispatched_only_once_until_arguments_or_turn_change():
     controller.after_call(name, args, json.dumps({**receipt, "reason": "TRADING_MODE_REQUIRED",
                                                   "status": "needs_input"}))
     assert controller.before_call(name, args).allows_execution
+
+    # Changing irrelevant target fields cannot keep the same missing intent alive.
+    for index in range(3):
+        varied = {"target": {"accountRef": str(index)}}
+        assert controller.before_call(name, varied).allows_execution
+        decision = controller.after_call(name, varied, json.dumps(receipt), failed=False)
+        assert decision.should_halt == (index == 2)

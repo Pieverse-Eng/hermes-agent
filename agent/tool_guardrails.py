@@ -302,6 +302,20 @@ _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
 }
 
 
+def _rejected_draft_fields(result: Any) -> tuple[str, ...] | None:
+    receipt = result if isinstance(result, dict) else safe_json_loads(result or "")
+    if (not isinstance(receipt, dict) or receipt.get("status") != "blocked"
+            or receipt.get("reason") != "INVALID_REQUEST" or receipt.get("retrySameInput") is not False):
+        return None
+    paths: set[str] = set()
+    fields = receipt.get("fields")
+    for field_info in fields if isinstance(fields, list) else ():
+        path = field_info.get("path") if isinstance(field_info, dict) else None
+        if isinstance(path, str) and 0 < len(path) <= 120 and all(part.isidentifier() for part in path.split(".")):
+            paths.add(path)
+    return tuple(sorted(paths)[:8])
+
+
 class ToolCallGuardrailController:
     """Per-turn controller for repeated failed/non-progressing tool calls."""
 
@@ -311,6 +325,8 @@ class ToolCallGuardrailController:
 
     def reset_for_turn(self) -> None:
         self._rejected_previews: dict[ToolCallSignature, str] = {}
+        self._last_draft_fields: tuple[str, ...] | None = None
+        self._same_draft_fields_count = 0
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         self._same_tool_failure_counts: dict[str, int] = {}
         # signature -> a mutating call succeeded since its last failure
@@ -382,16 +398,19 @@ class ToolCallGuardrailController:
         args = _coerce_args(args)
         signature = ToolCallSignature.from_call(tool_name, args)
         if tool_name == "pawpilot_paper_trade_prepare":
-            receipt = result if isinstance(result, dict) else safe_json_loads(result or "")
-            if (isinstance(receipt, dict) and receipt.get("status") == "blocked"
-                    and receipt.get("reason") == "INVALID_REQUEST" and receipt.get("retrySameInput") is False):
-                # Only deterministic argument validation survives intervening calls. Mode
-                # selection, unavailable quotes and other changing state may be retried.
-                fields = receipt.get("fields")
-                paths = [f["path"] for f in fields if isinstance(f, dict) and isinstance(f.get("path"), str)
-                         and f["path"] and all(s.isidentifier() for s in f["path"].split("."))] if isinstance(fields, list) else []
-                detail = ", ".join(paths[:8]) or "the draft arguments"
-                self._rejected_previews[signature] = f"The draft service rejected {detail}. I stopped the duplicate request before sending it."
+            # Argument validation is deterministic. A changed argument gets a new
+            # attempt, but varying unrelated arguments cannot keep one error alive.
+            paths = _rejected_draft_fields(result)
+            if paths is None or paths != self._last_draft_fields:
+                self._same_draft_fields_count = 0
+            self._last_draft_fields = paths
+            if paths is not None:
+                detail = ", ".join(paths) or "the draft arguments"
+                message = f"The draft service rejected {detail}. I stopped retrying."
+                self._rejected_previews[signature] = message
+                self._same_draft_fields_count += 1
+                if paths and self._same_draft_fields_count >= 3:
+                    return self._decide("halt", "rejected_preview_replay", tool_name, 3, signature, message=message)
         if failed is None:
             failed, _ = classify_tool_failure(tool_name, result)
         warnings = self.config.warnings_enabled
