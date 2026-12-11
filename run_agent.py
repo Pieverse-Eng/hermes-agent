@@ -1270,6 +1270,8 @@ class AIAgent(
             self._tool_guardrail_halt_decision = decision
 
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
+        if decision.code == "rejected_preview_replay":
+            return decision.message
         # Shown to the user as the reply, so no decision codes; the code stays in result["guardrail"].
         return (
             f"I stopped retrying because I kept running {decision.tool_name or 'the same tool'} "

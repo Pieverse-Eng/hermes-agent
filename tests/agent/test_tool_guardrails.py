@@ -400,3 +400,29 @@ def test_a_real_tool_error_is_still_a_failure():
     assert _detect_tool_failure("read_file", real)[0] is True
     # The marker is only honoured as the literal boolean, never as truthy prose.
     assert classify_tool_failure("read_file", '{"error": "x", "guardrail_refusal": "yes"}')[0] is True
+
+
+def test_invalid_draft_is_dispatched_only_once_until_arguments_or_turn_change():
+    controller = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    name = "pawpilot_paper_trade_prepare"
+    args = {"target": {"mode": "paper", "venue": "hyperliquid"}}
+    receipt = {"status": "blocked", "reason": "INVALID_REQUEST", "retrySameInput": False,
+               "fields": [{"path": "intent", "message": "Required"}]}
+    controller.after_call(name, args, json.dumps(receipt), failed=False)
+    assert controller.before_call(name, {**args, "intent": {"side": "buy"}}).allows_execution
+    replay = controller.before_call(name, {"target": {"venue": "hyperliquid", "mode": "paper"}})
+    assert not replay.allows_execution and replay.should_halt
+    assert "intent" in replay.message
+    controller.reset_for_turn()
+    assert controller.before_call(name, args).allows_execution
+    controller.after_call(name, args, json.dumps({**receipt, "reason": "TRADING_MODE_REQUIRED",
+                                                  "status": "needs_input"}))
+    assert controller.before_call(name, args).allows_execution
+
+    receipt.update(status="needs_input", reason="DRAFT_INTENT_INVALID")
+    # Changing irrelevant target fields cannot keep the same missing intent alive.
+    for index in range(3):
+        varied = {"target": {"accountRef": str(index)}}
+        assert controller.before_call(name, varied).allows_execution
+        decision = controller.after_call(name, varied, json.dumps(receipt), failed=False)
+        assert decision.should_halt == (index == 2)
