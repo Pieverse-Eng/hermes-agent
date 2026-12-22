@@ -406,11 +406,11 @@ def _canonical_tool_name(function_name: str) -> str:
 
 
 class _DraftSchemaRefusal(str):
-    def receipt(self, args):
+    def receipt(self, args, *, requires_mode=True):
         probe = json.loads(self)
         message = probe["error"]
         target = args.get("target")
-        missing_mode = not isinstance(target, dict) or not target.get("mode")
+        missing_mode = requires_mode and (not isinstance(target, dict) or not target.get("mode"))
         path = "target.mode" if missing_mode else probe.get("path", "arguments").removeprefix("arguments.")
         if missing_mode:
             message = ("Set target.mode from the owner's stated order mode. If unclear, use native clarify "
@@ -454,8 +454,8 @@ def _unwrap_tool_search_call(
         scope_block = _ts.validate_deferred_call_args(underlying, underlying_args)
         if scope_block is None:
             return underlying, underlying_args, None
-        from agent.tool_guardrails import PAWPILOT_DRAFT_TOOLS
-        if underlying in PAWPILOT_DRAFT_TOOLS:
+        from agent.tool_guardrails import PAWPILOT_DRAFT_TOOLS, PAWPILOT_RULE_TOOL
+        if underlying in PAWPILOT_DRAFT_TOOLS or underlying == PAWPILOT_RULE_TOOL:
             # Keep the deferred validation refusal local. Carry its concrete tool and
             # argument path into the same per-turn replay guard as direct calls.
             return underlying, underlying_args, _DraftSchemaRefusal(scope_block)
@@ -773,7 +773,9 @@ def _dispatch_authorized_once(
         guard = agent._tool_guardrails
         guardrail_decision = guard.before_call(ref.name, ref.args)
         if guardrail_decision.allows_execution:
-            block_body = scope_block.receipt(ref.args)
+            from agent.tool_guardrails import PAWPILOT_DRAFT_TOOLS
+            # Alerts and management calls do not choose between Paper and Live.
+            block_body = scope_block.receipt(ref.args, requires_mode=ref.name in PAWPILOT_DRAFT_TOOLS)
             guardrail_decision = guard.after_call(ref.name, ref.args, json.dumps(block_body), failed=False)
         if guardrail_decision.allows_execution:
             guardrail_decision = None

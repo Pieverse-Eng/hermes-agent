@@ -445,7 +445,7 @@ def test_missing_draft_mode_requires_corrected_mode_or_a_real_clarify_answer():
     assert guard.before_call(name, args).allows_execution
 
 
-@pytest.mark.parametrize("name", ["pawpilot_paper_trade_prepare", "pawpilot_paper_action_prepare"])
+@pytest.mark.parametrize("name", ["pawpilot_paper_trade_prepare", "pawpilot_paper_action_prepare", "pawpilot_rule_prepare"])
 def test_deferred_preview_schema_refusal_reports_once_then_stops_without_dispatch(name, monkeypatch):
     from types import SimpleNamespace
     from agent import tool_executor as executor
@@ -471,8 +471,14 @@ def test_deferred_preview_schema_refusal_reports_once_then_stops_without_dispatc
         assert state.blocked
         return json.loads(result)
 
-    assert request("ETH/USDC")["fields"][0]["path"] == "target.mode"
-    assert request("ETH")["code"] == "rejected_preview_replay"
+    if name == "pawpilot_rule_prepare":
+        result = request("ETH/USDC")
+        assert result["reason"] == "INVALID_REQUEST"
+        assert result["fields"][0]["path"] == "target"
+        assert request("ETH/USDC")["code"] == "rejected_preview_replay"
+    else:
+        assert request("ETH/USDC")["fields"][0]["path"] == "target.mode"
+        assert request("ETH")["code"] == "rejected_preview_replay"
 
 
 @pytest.mark.parametrize("name", ["pawpilot_paper_trade_prepare", "pawpilot_paper_action_prepare"])
@@ -494,3 +500,47 @@ def test_repairing_different_missing_order_fields_can_reach_the_preview(name, mo
         args["intent"][key] = value
     assert validate_deferred_call_args(name, args) is None
     assert guard.before_call(name, args).allows_execution
+
+
+def test_rule_retries_allow_corrections_but_never_replay_an_invalid_request():
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    name = "pawpilot_rule_prepare"
+    request = {"kind": "paper_condition", "target": {"mode": "paper", "symbol": "ETHUSDT"}}
+    invalid = json.dumps({"status": "blocked", "reason": "INVALID_REQUEST", "retrySameInput": False,
+                          "fields": [{"path": "quoteAmount", "message": "Required"}]})
+    guard.after_call(name, request, invalid)
+    assert guard.before_call(name, {**request, "quoteAmount": "25"}).allows_execution
+    replay = guard.before_call(name, request)
+    assert replay.should_halt and not replay.allows_execution
+    assert "quoteAmount" not in replay.message
+    guard.reset_for_turn()
+    assert guard.before_call(name, request).allows_execution
+
+
+def test_missing_fields_are_counted_per_operation_not_across_alerts_and_orders():
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    name = "pawpilot_rule_prepare"
+    invalid = json.dumps({"status": "blocked", "reason": "INVALID_REQUEST", "retrySameInput": False,
+               "fields": [{"path": "threshold", "message": "Required"}]})
+    for kind in ("alert", "paper_condition"):
+        for symbol in ("ETH", "SOL"):
+            args = {"kind": kind, "target": {"symbol": symbol}}
+            assert not guard.after_call(name, args, invalid).should_halt
+    # Varying another field on the same invalid operation does not indicate progress.
+    decision = guard.after_call(name, {"kind": "paper_condition", "side": "buy"}, invalid)
+    assert decision.should_halt and decision.code == "rejected_preview_replay"
+
+
+@pytest.mark.parametrize("name", ["pawpilot_position_research", "pawpilot_paper_trade_review", "pawpilot_paper_coach"])
+def test_only_host_confirmed_repeated_reads_stop_same_turn_replays(name):
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    request = {"target": {"symbol": "ETHUSDT"}}
+    guard.after_call(name, request, '{"status":"ready"}')
+    assert guard.before_call(name, request).allows_execution
+    guard.after_call(name, request, '{"status":"blocked","reason":"REPEATED_COACH_READ","retrySameInput":false}')
+    assert guard.before_call(name, {"target": {"symbol": "SOLUSDT"}}).allows_execution
+    replay = guard.before_call(name, request)
+    assert replay.should_halt and not replay.allows_execution
+    assert name not in replay.message
+    guard.reset_for_turn()
+    assert guard.before_call(name, request).allows_execution
