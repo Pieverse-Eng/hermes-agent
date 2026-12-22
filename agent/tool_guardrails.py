@@ -304,6 +304,8 @@ _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
 
 
 PAWPILOT_DRAFT_TOOLS = frozenset({"pawpilot_paper_trade_prepare", "pawpilot_paper_action_prepare"})
+PAWPILOT_RULE_TOOL = "pawpilot_rule_prepare"
+PAWPILOT_COACH_READS = frozenset({"pawpilot_paper_coach", "pawpilot_paper_trade_review", "pawpilot_position_research"})
 
 
 def _rejected_draft_fields(result: Any) -> tuple[str, ...] | None:
@@ -421,22 +423,39 @@ class ToolCallGuardrailController:
                        and row["user_response"] != TIMEOUT_RESPONSE for row in replies):
                     # The host checks the authenticated choice before issuing any card.
                     self._rejected_draft_modes.clear()
-        if tool_name in PAWPILOT_DRAFT_TOOLS:
+        if tool_name in PAWPILOT_COACH_READS:
+            # The host may already have published a card. A repeat refusal is
+            # conclusive only for the same request in this turn, not a new scope.
+            receipt = result if isinstance(result, dict) else safe_json_loads(result or "")
+            if (isinstance(receipt, dict) and receipt.get("status") == "blocked"
+                    and receipt.get("reason") == "REPEATED_COACH_READ" and receipt.get("retrySameInput") is False):
+                self._rejected_previews[signature] = (
+                    "I couldn't verify any more details for this review, so I stopped retrying."
+                )
+        if tool_name in PAWPILOT_DRAFT_TOOLS or tool_name == PAWPILOT_RULE_TOOL:
             # Argument validation is deterministic. A changed argument gets a new
             # attempt, but varying unrelated arguments cannot keep one error alive.
             receipt = result if isinstance(result, dict) else safe_json_loads(result or "")
-            if (isinstance(receipt, dict) and receipt.get("status") == "needs_input"
+            if (tool_name in PAWPILOT_DRAFT_TOOLS and isinstance(receipt, dict)
+                    and receipt.get("status") == "needs_input"
                     and receipt.get("reason") == "TRADING_MODE_REQUIRED" and receipt.get("retrySameInput") is False):
                 target = args.get("target")
                 mode = target.get("mode") if isinstance(target, Mapping) else None
                 self._rejected_draft_modes.add(mode if isinstance(mode, str) else None)
             paths = _rejected_draft_fields(receipt)
-            if paths is None or paths != self._last_draft_fields:
+            # Alert and condition drafts share a tool and some required fields.
+            # Do not count failures from a different operation as a retry.
+            kind = args.get("kind") if tool_name == PAWPILOT_RULE_TOOL else None
+            operation = kind if kind in ("alert", "paper_condition", "manage") else ""
+            failure = (tool_name, operation, *paths) if paths is not None else None
+            if failure is None or failure != self._last_draft_fields:
                 self._same_draft_fields_count = 0
-            self._last_draft_fields = paths
+            self._last_draft_fields = failure
             if paths is not None:
                 detail = ", ".join(paths) or "the draft arguments"
                 message = f"The draft service rejected {detail}. I stopped retrying."
+                if tool_name == PAWPILOT_RULE_TOOL:
+                    message = "I couldn't prepare this alert or conditional order. No change was made by this request."
                 self._rejected_previews[signature] = message
                 self._same_draft_fields_count += 1
                 if paths and self._same_draft_fields_count >= 3:
