@@ -544,3 +544,31 @@ def test_only_host_confirmed_repeated_reads_stop_same_turn_replays(name):
     assert name not in replay.message
     guard.reset_for_turn()
     assert guard.before_call(name, request).allows_execution
+
+
+@pytest.mark.parametrize("name", ["pawpilot_paper_trade_prepare", "pawpilot_paper_action_prepare", "pawpilot_rule_prepare"])
+def test_non_retryable_receipt_survives_intervening_reads_but_not_a_new_turn(name):
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    args = {"target": {"symbol": "ETH/USDT", "mode": "paper"}}
+    receipt = {"status": "blocked", "reason": "STALE_MARKET_DATA", "taskRef": "private",
+               "failure": {"category": "market", "retrySameInput": False, "recovery": "refresh_facts"}}
+    guard.after_call(name, args, json.dumps(receipt), failed=True)
+    guard.after_call("pawpilot_paper_trade_check", args, '{"status":"ready"}')
+    replay = guard.before_call(name, args)
+    assert replay.should_halt and not replay.allows_execution
+    assert "private" not in replay.message and "STALE_MARKET_DATA" not in replay.message
+    assert guard.before_call(name, {"target": {"symbol": "SOL/USDT", "mode": "paper"}}).allows_execution
+    guard.reset_for_turn()
+    assert guard.before_call(name, args).allows_execution
+
+
+def test_prepare_guard_respects_explicit_retry_and_flat_refusals():
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(hard_stop_enabled=False))
+    name, args = "pawpilot_paper_trade_prepare", {"intent": {"price": "1080"}}
+    for receipt in ({"status": "blocked", "retrySameInput": True},
+                    {"status": "ready", "retrySameInput": False}, {"status": "blocked", "failure": None}):
+        guard.after_call(name, args, json.dumps(receipt), failed=False)
+        assert guard.before_call(name, args).allows_execution
+        guard.reset_for_turn()
+    guard.after_call(name, args, '{"status":"blocked","reason":"WORKING_ORDER_EXISTS","retrySameInput":false}')
+    assert not guard.before_call(name, args).allows_execution

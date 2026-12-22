@@ -308,6 +308,16 @@ PAWPILOT_RULE_TOOL = "pawpilot_rule_prepare"
 PAWPILOT_COACH_READS = frozenset({"pawpilot_paper_coach", "pawpilot_paper_trade_review", "pawpilot_position_research"})
 
 
+def _final_draft_refusal(receipt: Any) -> bool:
+    """A settled host receipt cannot be refreshed by a new call ID in the same turn."""
+    if not isinstance(receipt, dict) or receipt.get("status") != "blocked":
+        return False
+    failure = receipt.get("failure")
+    # Native validation returns the policy directly, delegated previews nest it.
+    return (receipt.get("retrySameInput") is False
+            or (isinstance(failure, dict) and failure.get("retrySameInput") is False))
+
+
 def _rejected_draft_fields(result: Any) -> tuple[str, ...] | None:
     receipt = result if isinstance(result, dict) else safe_json_loads(result or "")
     if not isinstance(receipt, dict) or receipt.get("retrySameInput") is not False:
@@ -460,6 +470,14 @@ class ToolCallGuardrailController:
                 self._same_draft_fields_count += 1
                 if paths and self._same_draft_fields_count >= 3:
                     return self._decide("halt", "rejected_preview_replay", tool_name, 3, signature, message=message)
+            elif _final_draft_refusal(receipt):
+                # A fresh read can inform a corrected request, but cannot replace
+                # the task already bound to this preview. Never echo host internals.
+                self._rejected_previews[signature] = (
+                    "The market data was out of date. Please try again with a fresh quote."
+                    if receipt.get("reason") == "STALE_MARKET_DATA" else
+                    "I couldn't prepare this request, so I stopped retrying."
+                )
         if failed is None:
             failed, _ = classify_tool_failure(tool_name, result)
         warnings = self.config.warnings_enabled
